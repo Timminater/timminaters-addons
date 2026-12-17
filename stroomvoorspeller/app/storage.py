@@ -23,8 +23,65 @@ from zoneinfo import ZoneInfo
 
 UTC = timezone.utc
 RETENTION_DAYS = 180
+COMPACT_VERSION = 3
 SHARE_DATABASE_DIR = Path('/share/stroomvoorspeller')
 MEDIA_DATABASE_DIR = Path('/media/stroomvoorspeller')
+_SNAPSHOT_ZLIB_V1 = b"\x01"
+
+_COMPACT_POINTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS forecast_point_runs (
+  id INTEGER PRIMARY KEY,
+  run_id TEXT NOT NULL UNIQUE REFERENCES forecast_runs(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS forecast_point_details (
+  id INTEGER PRIMARY KEY, source TEXT NOT NULL, quality TEXT NOT NULL, reason TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_point_details_reason ON forecast_point_details(source,quality,reason);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_point_details_without_reason ON forecast_point_details(source,quality) WHERE reason IS NULL;
+CREATE TABLE IF NOT EXISTS forecast_point_values (
+  run_key INTEGER NOT NULL REFERENCES forecast_point_runs(id) ON DELETE CASCADE,
+  start_utc TEXT NOT NULL, end_utc TEXT NOT NULL, price REAL, lower_price REAL, upper_price REAL,
+  detail_id INTEGER NOT NULL REFERENCES forecast_point_details(id),
+  PRIMARY KEY(run_key,start_utc)
+) WITHOUT ROWID;
+CREATE VIEW IF NOT EXISTS forecast_points AS
+  SELECT r.run_id,p.start_utc,p.end_utc,p.price,p.lower_price,p.upper_price,d.source,d.quality,d.reason
+  FROM forecast_point_runs r JOIN forecast_point_values p ON p.run_key=r.id
+  JOIN forecast_point_details d ON d.id=p.detail_id;
+"""
+
+_LEGACY_POINTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS forecast_points (
+  run_id TEXT NOT NULL REFERENCES forecast_runs(id) ON DELETE CASCADE,
+  start_utc TEXT NOT NULL, end_utc TEXT NOT NULL, price REAL,
+  lower_price REAL, upper_price REAL, source TEXT NOT NULL,
+  quality TEXT NOT NULL, reason TEXT, PRIMARY KEY(run_id, start_utc)
+) WITHOUT ROWID;
+"""
+
+
+def _encode_snapshot(raw: str) -> str | bytes:
+    data = raw.encode("utf-8")
+    packed = _SNAPSHOT_ZLIB_V1 + hashlib.sha256(data).digest() + zlib.compress(data)
+    return packed if len(packed) < len(data) else raw
+
+
+def _snapshot_text(raw: str | bytes) -> str:
+    if isinstance(raw, str):
+        return raw
+    if raw[:1] != _SNAPSHOT_ZLIB_V1:
+        raise ValueError("Onbekend formaat van bronopname")
+    try:
+        data = zlib.decompress(raw[33:])
+    except zlib.error as exc:
+        raise ValueError("Bronopname is beschadigd") from exc
+    if hashlib.sha256(data).digest() != raw[1:33]:
+        raise ValueError("Controle van bronopname mislukt")
+    return data.decode("utf-8")
+
+
+def decode_snapshot_payload(raw: str | bytes) -> Any:
+    return json.loads(_snapshot_text(raw))
 
 
 def price_archive_key(entity_id: str, price_field: str = "tax_included",
@@ -104,7 +161,12 @@ class Store:
     def _init_db(self) -> None:
         with self._lock, closing(self._connect()) as db, db:
             db.execute("PRAGMA journal_mode=WAL")
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            new_database = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone() is None
+            if version > COMPACT_VERSION:
+                raise ValueError("Deze Stroomvoorspeller-versie kan het databaseformaat niet openen")
             db.executescript("""
+            BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS forecast_quality (scope TEXT PRIMARY KEY, payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS settings (
               key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL
@@ -167,17 +229,34 @@ class Store:
               DELETE FROM weather_blobs WHERE id=OLD.blob_id
                 AND NOT EXISTS (SELECT 1 FROM forecast_weather_refs WHERE blob_id=OLD.blob_id);
             END;
-            CREATE TABLE IF NOT EXISTS forecast_points (
+            CREATE TABLE IF NOT EXISTS epex_evidence_blocks (
+              id INTEGER PRIMARY KEY, digest BLOB NOT NULL UNIQUE, payload BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS epex_evidence_refs (
               run_id TEXT NOT NULL REFERENCES forecast_runs(id) ON DELETE CASCADE,
-              start_utc TEXT NOT NULL, end_utc TEXT NOT NULL, price REAL,
-              lower_price REAL, upper_price REAL, source TEXT NOT NULL,
-              quality TEXT NOT NULL, reason TEXT, PRIMARY KEY(run_id, start_utc)
+              kind TEXT NOT NULL CHECK(kind IN ('training_blocks','target_blocks')),
+              position INTEGER NOT NULL,
+              block_id INTEGER NOT NULL REFERENCES epex_evidence_blocks(id),
+              PRIMARY KEY(run_id,kind,position)
             ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS idx_epex_evidence_block ON epex_evidence_refs(block_id);
+            CREATE TRIGGER IF NOT EXISTS delete_unused_epex_evidence AFTER DELETE ON epex_evidence_refs BEGIN
+              DELETE FROM epex_evidence_blocks WHERE id=OLD.block_id
+                AND NOT EXISTS (SELECT 1 FROM epex_evidence_refs WHERE block_id=OLD.block_id);
+            END;
             CREATE TABLE IF NOT EXISTS source_status (
               source TEXT PRIMARY KEY, last_success TEXT, last_attempt TEXT,
               error TEXT, detail_json TEXT NOT NULL DEFAULT '{}'
             );
-            """)
+            CREATE TABLE IF NOT EXISTS season_daily (
+              day TEXT NOT NULL, method TEXT NOT NULL, model_version TEXT NOT NULL,
+              lead_days INTEGER NOT NULL, n INTEGER NOT NULL, total_error REAL NOT NULL, total_bias REAL NOT NULL,
+              PRIMARY KEY(day,method,model_version,lead_days)
+            ) WITHOUT ROWID;
+            """ + (
+                _COMPACT_POINTS_SCHEMA + f"PRAGMA user_version={COMPACT_VERSION};" if new_database else
+                _LEGACY_POINTS_SCHEMA if version < COMPACT_VERSION else ""
+            ))
 
     def read_quality(self, scope):
         with closing(self._connect()) as db:
@@ -203,8 +282,9 @@ class Store:
                            (key, json.dumps(value, separators=(",", ":"), allow_nan=False), now))
         return self.get_settings()
 
-    def upsert_quarters(self, rows: Iterable[Mapping[str, Any]]) -> int:
+    def upsert_quarters(self, rows: Iterable[Mapping[str, Any]], *, count_changed=False) -> int:
         items = []
+        changed = 0
         for r in rows:
             start, end = utc_iso(r["start_utc"]), utc_iso(r["end_utc"])
             if datetime.fromisoformat(end.replace("Z", "+00:00")) - datetime.fromisoformat(start.replace("Z", "+00:00")) != timedelta(minutes=15):
@@ -227,13 +307,14 @@ class Store:
                     published = old["published_at"]
                     if old["source"] == source and old["quality"] == quality:
                         continue
+                changed += 1
                 revision = (entity_id,start,end,price,unit,source,observed,published,quality)
                 db.execute("INSERT OR IGNORE INTO quarter_price_revisions VALUES(?,?,?,?,?,?,?,?,?)", revision)
                 db.execute("""INSERT INTO quarter_prices(entity_id,start_utc,end_utc,price,unit,source,observed_at,published_at,quality)
                   VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(entity_id,start_utc) DO UPDATE SET
                   end_utc=excluded.end_utc,price=excluded.price,unit=excluded.unit,source=excluded.source,
                   observed_at=excluded.observed_at,published_at=excluded.published_at,quality=excluded.quality""", revision)
-        return len(items)
+        return changed if count_changed else len(items)
 
     def upsert_hourly(self, rows: Iterable[Mapping[str, Any]]) -> int:
         items = [(str(r["entity_id"]), utc_iso(r["start_utc"]), utc_iso(r["end_utc"]), float(r["price"]),
@@ -280,9 +361,12 @@ class Store:
         return [dict(r) for r in rows]
 
     def save_snapshot(self, issued_at: datetime, source: str, payload: Any, error: str | None = None) -> int:
+        raw = json.dumps(payload, separators=(",", ":"), allow_nan=False)
         with self._lock, self._connect() as db:
+            if db.execute("PRAGMA user_version").fetchone()[0] >= COMPACT_VERSION:
+                raw = _encode_snapshot(raw)
             cur = db.execute("INSERT INTO input_snapshots(issued_at,source,payload_json,error) VALUES(?,?,?,?)",
-                             (utc_iso(issued_at), source, json.dumps(payload, separators=(",", ":"), allow_nan=False), error))
+                             (utc_iso(issued_at), source, raw, error))
             return int(cur.lastrowid)
 
     def latest_snapshot(self, source: str, successful_only: bool = False, *, as_of: datetime | None = None) -> dict[str, Any] | None:
@@ -296,7 +380,7 @@ class Store:
         if not row:
             return None
         item = dict(row)
-        item["payload"] = json.loads(item.pop("payload_json"))
+        item["payload"] = decode_snapshot_payload(item.pop("payload_json"))
         return item
 
     def save_forecast(self, run_id: str, issued_at: datetime, model_version: str, quality: str,
@@ -309,6 +393,12 @@ class Store:
         history = compact_inputs.pop("history", None)
         if history is not None:
             compact_inputs["history_chunked"] = True
+        evidence = compact_inputs.get("epex_evidence")
+        if evidence is not None:
+            compact_inputs["epex_evidence"] = {
+                key: value for key, value in evidence.items() if key not in {"training_blocks", "target_blocks"}
+            }
+            compact_inputs["epex_evidence_shared"] = True
         with self._lock, closing(self._connect()) as db, db:
             db.execute("INSERT OR REPLACE INTO forecast_runs VALUES(?,?,?,?,?,?)",
                        (run_id, utc_iso(issued_at), model_version, quality,
@@ -318,10 +408,39 @@ class Store:
                 self._save_weather(db, run_id, weather)
             if history is not None:
                 self._save_forecast_history(db, run_id, history)
-            db.execute("DELETE FROM forecast_points WHERE run_id=?", (run_id,))
-            db.executemany("INSERT INTO forecast_points VALUES(?,?,?,?,?,?,?,?,?)",
-                [(run_id, utc_iso(p["start_utc"]), utc_iso(p["end_utc"]), p.get("price"), p.get("lower"), p.get("upper"),
-                  str(p.get("source", "model")), str(p.get("quality", quality)), p.get("reason")) for p in points])
+            if evidence is not None:
+                self._save_epex_evidence(db, run_id, evidence)
+            rows = [(utc_iso(p["start_utc"]), utc_iso(p["end_utc"]), p.get("price"), p.get("lower"), p.get("upper"),
+                     str(p.get("source", "model")), str(p.get("quality", quality)), p.get("reason")) for p in points]
+            if db.execute("PRAGMA user_version").fetchone()[0] < COMPACT_VERSION:
+                db.executemany("INSERT INTO forecast_points VALUES(?,?,?,?,?,?,?,?,?)",
+                               ((run_id, *row) for row in rows))
+            elif rows:
+                self._save_compact_points(db, run_id, rows)
+
+    @staticmethod
+    def _save_compact_points(db, run_id, rows):
+        run_key = db.execute("INSERT INTO forecast_point_runs(run_id) VALUES(?)", (run_id,)).lastrowid
+        details = {}
+        for detail in dict.fromkeys(row[5:] for row in rows):
+            db.execute("INSERT OR IGNORE INTO forecast_point_details(source,quality,reason) VALUES(?,?,?)", detail)
+            details[detail] = db.execute(
+                "SELECT id FROM forecast_point_details WHERE source=? AND quality=? AND reason IS ?", detail
+            ).fetchone()[0]
+        db.executemany("INSERT INTO forecast_point_values VALUES(?,?,?,?,?,?,?)",
+                       ((run_key, *row[:5], details[row[5:]]) for row in rows))
+
+    @staticmethod
+    def _save_epex_evidence(db, run_id, evidence):
+        for kind in ("training_blocks", "target_blocks"):
+            for position, block in enumerate(evidence[kind]):
+                raw = base64.b64decode(block, validate=True)
+                digest = hashlib.sha256(raw).digest()
+                row = db.execute("SELECT id FROM epex_evidence_blocks WHERE digest=?", (digest,)).fetchone()
+                block_id = row[0] if row else db.execute(
+                    "INSERT INTO epex_evidence_blocks(digest,payload) VALUES(?,?)", (digest, raw)
+                ).lastrowid
+                db.execute("INSERT INTO epex_evidence_refs VALUES(?,?,?,?)", (run_id, kind, position, block_id))
 
     @staticmethod
     def _save_weather(db, run_id, weather):
@@ -356,8 +475,21 @@ class Store:
             db.execute("INSERT INTO forecast_history_refs VALUES(?,?,?)", (run_id, position, chunk_id))
 
     @staticmethod
-    def _decode_forecast_history(db: sqlite3.Connection, run_id: str, inputs: dict, *, include_history: bool = True) -> None:
+    def _decode_forecast_history(db: sqlite3.Connection, run_id: str, inputs: dict, *, include_history: bool = True,
+                                 include_epex_evidence: bool = False) -> None:
         Store._read_weather(db, run_id, inputs)
+        if inputs.pop("epex_evidence_shared", False) and include_epex_evidence:
+            manifest = inputs["epex_evidence"]
+            for kind in ("training_blocks", "target_blocks"):
+                manifest[kind] = []
+            refs = db.execute("""
+                SELECT r.kind,b.digest,b.payload FROM epex_evidence_refs r
+                JOIN epex_evidence_blocks b ON b.id=r.block_id WHERE r.run_id=? ORDER BY r.kind,r.position
+            """, (run_id,))
+            for kind, digest, raw in refs:
+                if hashlib.sha256(raw).digest() != digest:
+                    raise ValueError(f"Controle van Epex-invoer mislukt voor run {run_id}")
+                manifest[kind].append(base64.b64encode(raw).decode("ascii"))
         chunked = inputs.pop("history_chunked", False)
         compressed = inputs.pop("history_zlib_b64", None)
         if not include_history:
@@ -373,7 +505,7 @@ class Store:
     def latest_forecast(self, entity_id: str | None = None, price_field: str | None = None,
                         tariff_unit: str | None = None, *, method: str | None = None,
                         evaluation_mode: str = "live", model_version: str | None = None,
-                        include_history: bool = True, include_points: bool = True,
+                        include_history: bool = True, include_points: bool = True, include_epex_evidence: bool = False,
                         since: datetime | None = None) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
         version_clause = " AND model_version=?" if model_version is not None else ""
         since_clause = " AND issued_at>=?" if since is not None else ""
@@ -393,7 +525,8 @@ class Store:
             points = db.execute("SELECT * FROM forecast_points WHERE run_id=? ORDER BY start_utc",
                                 (run["id"],)).fetchall() if include_points else []
             d = dict(run); d["reasons"] = json.loads(d.pop("reasons_json")); d["inputs"] = json.loads(d.pop("inputs_json"))
-            self._decode_forecast_history(db, run["id"], d["inputs"], include_history=include_history)
+            self._decode_forecast_history(db, run["id"], d["inputs"], include_history=include_history,
+                                          include_epex_evidence=include_epex_evidence)
         return d, [dict(p) for p in points]
 
     def forecast_snapshots(self, entity_id: str | None = None,

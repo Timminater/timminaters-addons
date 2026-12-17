@@ -61,6 +61,43 @@ def collect(store, clock, stopped=lambda: False):
             store.set_source_status(source, success=True, attempted_at=now, detail={"points": len(snap["values"])})
 
 
+def timely_coverage(service, db, research):
+    """Count once per delivery quarter, strictly before first availability of the price."""
+    from .quarter_analysis import _actuals
+    from .storage import decode_snapshot_payload
+    cfg = service.get_settings()
+    entity = service._price_identity(cfg)
+    if not entity:
+        return
+    now = service.clock()
+    since = now - timedelta(days=45)
+    truth = _actuals(db, service._archive_entity(entity, cfg), utc_iso(since), utc_iso(now))
+    known = {stamp: row[2] for stamp, row in truth.items() if row[3] < now}
+    for row in research:
+        if not row['source'].startswith(SOURCE):
+            continue
+        covered = set()
+        for issued, raw in db.execute("""SELECT issued_at,payload_json FROM input_snapshots
+                WHERE source=? AND issued_at BETWEEN ? AND ? AND error IS NULL""",
+                (row['source'], utc_iso(since - timedelta(days=2)), utc_iso(now))):
+            try:
+                snap = decode_snapshot_payload(raw)
+                step = snap['interval_minutes']
+                observed = max(issued, utc_iso(parse_dt(snap['observed_at'])))
+                if step not in (15, 30, 60) or snap['unit'] != 'MW':
+                    continue
+                for start, value in snap['values'].items():
+                    if type(value) not in (float, int) or not math.isfinite(value):
+                        continue
+                    for minutes in range(0, step, 15):
+                        stamp = utc_iso(parse_dt(start) + timedelta(minutes=minutes)) if minutes else start
+                        if stamp in known and observed < min(known[stamp], stamp):
+                            covered.add(stamp)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+        row.update(known_quarters=len(known), timely_quarters=len(covered))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)

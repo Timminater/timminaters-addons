@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import os
+import sqlite3
 import threading
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -15,7 +16,7 @@ import pytest
 
 from app.backend import AppService, make_handler
 from app.compact_database import compact_copy, compact_on_start
-from app.data_management import cleanup, export_archive, storage_status
+from app.data_management import cleanup, export_archive, export_status, storage_status
 from app.local_runtime import BUSY
 from app.storage import Store, price_archive_key, utc_iso
 
@@ -105,8 +106,23 @@ def test_forecast_history_shares_unchanged_days_and_reads_legacy_runs(tmp_path):
     assert store.latest_forecast()[0]['inputs']['history'] == recent_history
 
 
+def _legacy_store(path):
+    from app.storage import _LEGACY_POINTS_SCHEMA
+
+    store = Store(path)
+    with closing(store._connect()) as db, db:
+        db.executescript("""
+            DROP VIEW forecast_points;
+            DROP TABLE forecast_point_values;
+            DROP TABLE forecast_point_runs;
+            DROP TABLE forecast_point_details;
+            PRAGMA user_version=2;
+        """ + _LEGACY_POINTS_SCHEMA)
+    return store
+
+
 def test_compact_copy_preserves_history_points_and_source_wal(tmp_path):
-    store = Store(tmp_path / 'original')
+    store = _legacy_store(tmp_path / 'original')
     store.set_settings({'tariff_unit': 'EUR/kWh'})
     history = [{'start_utc': utc_iso(NOW), 'price': .12}]
     point = {'start_utc': NOW, 'end_utc': NOW + timedelta(minutes=15), 'price': .23}
@@ -131,7 +147,7 @@ def test_compact_copy_preserves_history_points_and_source_wal(tmp_path):
 def test_startup_compaction_retries_on_failure_and_replaces_only_after_verification(tmp_path, monkeypatch):
     import app.compact_database as migration
 
-    store = Store(tmp_path)
+    store = _legacy_store(tmp_path)
     history = [{"start_utc": utc_iso(NOW), "price": .12}]
     packed = base64.b64encode(zlib.compress(json.dumps(history).encode())).decode()
     store.save_forecast("legacy", NOW, "v", "q", [], {"history_zlib_b64": packed}, [
@@ -171,6 +187,68 @@ def test_startup_compaction_retries_on_failure_and_replaces_only_after_verificat
     assert not (tmp_path / ".stroomvoorspeller-compaction").exists()
 
 
+@pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="Opstartmigratie draait in de Linux-add-on")
+@pytest.mark.parametrize("extra_bytes", [0, 512 * 1024])
+def test_startup_compaction_keeps_legacy_store_usable_when_disk_is_full(tmp_path, monkeypatch, extra_bytes):
+    from collections import namedtuple
+    import app.compact_database as migration
+
+    store = _legacy_store(tmp_path)
+    original_inode = store.path.stat().st_ino
+    store.set_settings({'large': 'x' * 1024 ** 2})
+    usage = namedtuple("Usage", ("total", "used", "free"))
+    free = migration._DISK_RESERVE + extra_bytes if extra_bytes else 0
+    monkeypatch.setattr(migration.shutil, "disk_usage", lambda _: usage(free + 1, 1, free))
+    with pytest.raises((ValueError, sqlite3.OperationalError), match="Onvoldoende vrije schijfruimte|disk is full"):
+        compact_on_start(store.path)
+    assert store.path.stat().st_ino == original_inode
+    assert not (tmp_path / ".stroomvoorspeller-compaction").exists()
+    store.save_forecast("still-working", NOW, "v1", "ok", [], {}, [
+        {"start_utc": NOW, "end_utc": NOW + timedelta(minutes=15), "price": .23}
+    ])
+    assert Store(tmp_path).latest_forecast()[1][0]["price"] == .23
+
+
+def test_compact_store_roundtrip_and_prune(tmp_path):
+    from app.storage import decode_snapshot_payload
+
+    store = _legacy_store(tmp_path / 'original')
+    earlier = NOW - timedelta(days=181)
+    payload = {'data': 'wind ☀' * 2048}
+    old_id = store.save_snapshot(earlier, 'weather', payload)
+    snap_id = store.save_snapshot(NOW, 'weather', payload)
+    points = [{'start_utc': NOW + timedelta(minutes=15 * idx),
+               'end_utc': NOW + timedelta(minutes=15 * (idx + 1)),
+               'price': price, 'reason': reason, 'lower': -.75, 'upper': .73}
+              for idx, (price, reason) in enumerate([(None, ''), (-.34, None), (.3, None)])]
+    blocks = [base64.b64encode(zlib.compress(value)).decode() for value in (b'shared', b'targets')]
+    evidence = {'format': 'epex-f64-le-v1', 'training_blocks': [blocks[0]], 'target_blocks': blocks}
+    store.save_forecast('old', earlier, 'v1', 'indicative', [], {'epex_evidence': evidence}, points)
+    store.save_forecast('new', NOW, 'v1', 'indicative', [], {'epex_evidence': evidence}, points)
+    original = store.latest_forecast(include_epex_evidence=True)
+    target, _ = compact_copy(store.path, tmp_path / 'compact')
+    compact = Store(target.parent)
+    assert compact.latest_forecast(include_epex_evidence=True) == original
+    assert compact.latest_forecast()[0]['inputs']['epex_evidence'] == {'format': 'epex-f64-le-v1'}
+    assert compact.latest_snapshot('weather')['payload'] == payload
+    assert compact.save_snapshot(NOW, 'weather', payload) == snap_id + 1
+    compact.prune(NOW)
+    with closing(compact._connect()) as db:
+        assert db.execute('SELECT COUNT(*) FROM forecast_points').fetchone()[0] == 3
+        assert db.execute('SELECT COUNT(*) FROM epex_evidence_blocks').fetchone()[0] == 2
+        encoded = db.execute('SELECT payload_json FROM input_snapshots WHERE id=?', (snap_id,)).fetchone()[0]
+        assert isinstance(encoded, bytes) and decode_snapshot_payload(encoded) == payload
+        assert db.execute('SELECT 1 FROM input_snapshots WHERE id=?', (old_id,)).fetchone() is None
+        altered = encoded[:1] + bytes(32) + encoded[33:]
+        with pytest.raises(ValueError, match='Controle van bronopname'):
+            decode_snapshot_payload(altered)
+    compact.save_forecast('new', NOW, 'v2', 'ok', [], {}, [points[1]])
+    assert len(compact.latest_forecast()[1]) == 1
+    with closing(compact._connect()) as db, db:
+        assert not db.execute('PRAGMA foreign_key_check').fetchall()
+        assert db.execute('SELECT COUNT(*) FROM epex_evidence_blocks').fetchone()[0] == 0
+
+
 def test_cleanup_models_preserves_selected_model_and_does_not_follow_symlinks(tmp_path):
     app = fixture_app(tmp_path)
     for folder in ('timestral-28m', 'timestral-5m', 'epex'):
@@ -187,6 +265,65 @@ def test_cleanup_models_preserves_selected_model_and_does_not_follow_symlinks(tm
     with pytest.raises(ValueError, match='symbolische'):
         cleanup(app, {'action': 'epex_cache', 'confirmed': True})
     assert (outside / 'keep').read_text() == 'safe'
+
+
+def add_comparison(app, *, state='paused', model='5M'):
+    from app import model_comparisons as comparisons
+
+    with comparisons._db(app) as db:
+        db.execute("""INSERT INTO jobs(id, created_at, updated_at, state, config, settings, cases, archive, unit, confirmed)
+                      VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                   ('example', utc_iso(NOW), utc_iso(NOW), state, json.dumps({'models':[model]}),
+                    json.dumps({'latitude':52.123456, 'longitude':4.123456}), '[]', 'sensor.secret', 'EUR/kWh', 1))
+        db.execute("INSERT INTO results VALUES(?,?,?,?,?,?)", ('example', utc_iso(NOW), model, 'done',
+                   json.dumps({'origin':'replay', 'version':'timestral-local', 'message':'SECRET_RUN',
+                               'usage':{'cpu_s':2, 'elapsed_s':3, 'peak_mib':200}}),
+                   comparisons._pack([{'start_utc':utc_iso(NOW),'end_utc':utc_iso(NOW + timedelta(minutes=15)),
+                                       'actual':.1,'price':.22,'reason':'SECRET_POINT'}])))
+
+
+def test_storage_and_cleanup_protect_models_selected_or_needed_by_comparison(tmp_path):
+    app = fixture_app(tmp_path)
+    for model in ('5M', '28M', '123M'):
+        path = tmp_path / 'models' / ('timestral-' + model.lower())
+        path.mkdir(parents=True)
+        (path / 'weights').write_bytes(b'weights')
+    add_comparison(app)
+    status = storage_status(app)
+    assert status['comparisons']['jobs'] == status['comparisons']['results'] == 1
+    assert status['comparison_bytes'] > 0
+    assert status['archive']['price_days'] == 2
+    models = {item['size']: item for item in status['models']}
+    assert models['5M']['in_use']
+    assert models['28M']['selected']
+    for model in ('5M', '28M'):
+        with pytest.raises(ValueError, match='kan niet worden verwijderd'):
+            cleanup(app, {'action':'timestral_model','model': model, 'confirmed': True})
+    result = cleanup(app, {'action':'timestral_model','model':'123M', 'confirmed': True})
+    assert result['removed'] == {'timestral-123m': 7}
+    assert (tmp_path / 'models/timestral-5m').exists()
+    assert (tmp_path / 'models/timestral-28m').exists()
+
+
+def test_export_comparison_results_privacy_and_lock_until_download_closes(tmp_path):
+    app = fixture_app(tmp_path)
+    add_comparison(app)
+    with export_archive(app, 7) as output, zipfile.ZipFile(output) as archive:
+        assert export_status(app)['state'] == 'ready'
+        assert export_status(app)['bytes'] > 0
+        assert app._export_lock.locked()
+        with pytest.raises(ValueError, match='Er loopt al een export'):
+            export_archive(app, 7)
+        payload = archive.read('model_comparisons.jsonl')
+        for secret in (b'SECRET', b'52.123456', b'4.123456', b'sensor.secret'):
+            assert secret not in payload
+        comparison = json.loads(payload)
+        assert comparison['model'] == '5M'
+        assert comparison['points'][0]['actual'] == .1
+        assert comparison['points'][0]['price'] == .22
+        assert comparison['usage']['cpu_s'] == 2
+    assert not app._export_lock.locked()
+    assert export_status(app)['state'] == 'done'
 
 
 def test_cleanup_requires_valid_explicit_consent_and_idle_jobs(tmp_path):
@@ -225,6 +362,27 @@ def test_export_filters_private_fields_and_links_truth_to_predictions(tmp_path):
     with export_archive(app, 60) as output, zipfile.ZipFile(output) as archive:
         runs = [json.loads(line) for line in archive.read('forecast_runs.jsonl').splitlines()]
         assert {r['evaluation_mode'] for r in runs} == {'live', 'historical'}
+
+
+def test_research_export_reads_compressed_snapshots_without_coordinates(tmp_path):
+    app = fixture_app(tmp_path)
+    wind = [7.0] * 96
+    app.store.save_snapshot(NOW, 'weather_by_location', {
+        'profile': 'local', 'locations': [{'latitude': 52.123456, 'longitude': 4.123456, 'name': 'SECRET',
+        'time_utc': [(NOW + timedelta(hours=i)).strftime('%Y-%m-%dT%H:%M') for i in range(len(wind))],
+        'values': {'wind_speed_100m': wind}, 'units': {'wind_speed_100m': 'm/s'}}],
+    })
+    app.store.save_snapshot(NOW, 'ned_residual_load', {
+        'forecast_from': utc_iso(NOW), 'hourly': {utc_iso(NOW + timedelta(hours=i)): [20] for i in range(96)},
+    })
+    with export_archive(app, 7) as output, zipfile.ZipFile(output) as archive:
+        grid = archive.read('weather_by_location.jsonl')
+        for value in (b'SECRET', b'52.123456', b'4.123456'):
+            assert value not in grid
+        location, = json.loads(grid)['locations']
+        assert location['time_utc'][0] == utc_iso(NOW)
+        assert location['values']['wind_speed_100m'] == wind
+        assert json.loads(archive.read('research_forecasts.jsonl'))['residual_load'][utc_iso(NOW)] == [20]
 
 
 def test_export_all_has_no_date_cutoff_and_releases_lock(tmp_path):

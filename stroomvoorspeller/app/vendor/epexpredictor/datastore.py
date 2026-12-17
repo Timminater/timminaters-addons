@@ -1,10 +1,16 @@
 import abc
 import asyncio
+import gzip
+import json
 import logging
 import os
+import zlib
 from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Self
 
+import numpy as np
 import pandas as pd
 
 from .priceregion import PriceRegion
@@ -40,6 +46,8 @@ class DataStore:
 
         self.last_updated = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
+        self.cache_state = 'missing'
+        self.cache_fault = None
         self.horizon_cutoff = None
         self.known_source_horizon = None
         self.source_horizon_revalitation_ts = None
@@ -154,45 +162,75 @@ class DataStore:
     def get_storage_file(self):
         if self.storage_dir is None or self.storage_fn_prefix is None:
             return None
-        if not os.path.exists(self.storage_dir):
-            os.makedirs(self.storage_dir)
         return f"{self.storage_dir}/{self.storage_fn_prefix}_{self.region.bidding_zone_entsoe}.json.gz"
+
+    def expected_columns(self):
+        return None
+
+    def _read_cache(self, path):
+        with gzip.open(path, "rt", encoding="utf-8") as stream:
+            frame = pd.read_json(stream, convert_dates=False, precise_float=True)
+        if frame.empty or not frame.columns.is_unique or not frame.index.is_unique:
+            raise ValueError("Ongeldige cachetabel")
+        expected = self.expected_columns()
+        if expected is not None and set(frame.columns) != set(expected):
+            raise ValueError("Ongeldige cachekolommen")
+        if not all(pd.api.types.is_numeric_dtype(dtype) for dtype in frame.dtypes):
+            raise ValueError("Ongeldig datatype in cache")
+        index = (pd.to_datetime(frame.index, unit="ms", utc=True)
+                 if pd.api.types.is_integer_dtype(frame.index.dtype) else pd.to_datetime(frame.index, utc=True))
+        if index.hasnans or not index.is_monotonic_increasing or not index.is_unique or not (index.floor("15min") == index).all():
+            raise ValueError("Ongeldige kwartiertijden in cache")
+        if not np.isfinite(frame.to_numpy(dtype="float64")).all():
+            raise ValueError("Cache bevat ontbrekende of ongeldige waarden")
+        frame.index = index.rename("time")
+        return frame
+
+    def _write_cache(self, path, frame):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", suffix=".tmp", delete=False) as handle:
+            temporary = Path(handle.name)
+        try:
+            # pandas.to_json caps decimal precision at fifteen places. Encode
+            # Python floats directly so a restart restores identical training input.
+            index = frame.index.as_unit("ms").asi8
+            with gzip.open(temporary, "wt", encoding="utf-8") as stream:
+                stream.write("{")
+                for position, name in enumerate(frame.columns):
+                    if position:
+                        stream.write(",")
+                    stream.write(json.dumps(name) + ":")
+                    json.dump(dict(zip(map(int, index), frame[name].tolist(), strict=True)),
+                              stream, allow_nan=False, separators=(",", ":"))
+                stream.write("}")
+            self._read_cache(temporary)
+            with temporary.open("rb+") as handle:
+                os.fsync(handle.fileno())
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     async def serialize(self):
         fn = self.get_storage_file()
-        if fn is not None:
-            log.info(f"{self.region.bidding_zone_entsoe}: storing new {self.storage_fn_prefix} data")
-            # A historical worker may yield to the live run during serialization.
-            temporary = fn + '.tmp'
-            await asyncio.to_thread(self.data.to_json, temporary, compression='gzip')
-            os.replace(temporary, fn)
+        if fn is not None and not self.data.empty:
+            await asyncio.to_thread(self._write_cache, Path(fn), self.data)
+            self.cache_state = "recovered" if self.cache_fault else "ready"
 
     async def load(self) -> Self:
         fn = self.get_storage_file()
+        if fn is None:
+            return self
         try:
-            if fn is not None and os.path.exists(fn):
-                log.info(f"{self.region.bidding_zone_entsoe}: loading persisted {self.storage_fn_prefix} data")
-                self.data = await asyncio.to_thread(pd.read_json, fn, compression='gzip')
-
-                # Handle index type: to_json saves DatetimeIndex as epoch milliseconds,
-                # which read_json loads as Int64Index. Convert back to DatetimeIndex.
-                if pd.api.types.is_integer_dtype(self.data.index.dtype):
-                    # Index values are epoch milliseconds
-                    self.data.index = pd.to_datetime(self.data.index, unit='ms', utc=True)
-                elif isinstance(self.data.index, pd.DatetimeIndex) and self.data.index.tz is None:
-                    # Index is DatetimeIndex but naive, localize to UTC
-                    self.data.index = self.data.index.tz_localize("UTC")
-                elif not isinstance(self.data.index, pd.DatetimeIndex):
-                    # Unexpected index type - log warning and attempt conversion
-                    log.warning(f"{self.region.bidding_zone_entsoe}: Unexpected index type {type(self.data.index).__name__} in persisted data, "
-                            f"attempting datetime conversion")
-                    self.data.index = pd.to_datetime(self.data.index, utc=True)
-
-                self.data.index.set_names("time", inplace=True)
-                self.data.dropna(inplace=True)
-
-                self.last_updated = datetime.fromtimestamp(os.path.getmtime(fn), tz=timezone.utc)
-        except Exception as e:
-            log.error(f"Failed to load data store from file: {fn} -> {str(e)}")
-            raise
+            frame = await asyncio.to_thread(self._read_cache, fn)
+            self.last_updated = datetime.fromtimestamp(os.path.getmtime(fn), tz=timezone.utc)
+        except FileNotFoundError:
+            return self
+        except (ValueError, EOFError, gzip.BadGzipFile, zlib.error):
+            # Keep the original file until a validated replacement is available.
+            self.cache_state = "corrupt"
+            self.cache_fault = "invalid_cache"
+            log.warning("Invalid Epex cache (%s); rebuilding from the source", self.storage_fn_prefix)
+        else:
+            self.data = frame
+            self.cache_state = "ready"
         return self

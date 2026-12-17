@@ -50,13 +50,19 @@ def timestral_status(data_dir, model="209M"):
             "busy": BUSY.locked(), "job": {"state": "idle"}}
 
 
+class LocalWorkerError(ValueError):
+    def __init__(self, message, detail=None):
+        super().__init__(message)
+        self.detail = detail if isinstance(detail, dict) else {}
+
+
 def run_local(method, payload, settings, *, timeout=300):
     """Use stdin JSON, fixed module/operation, bounded threads, no shell or URLs.
 
     Only this function starts heavy work. Killing the child releases model RAM.
     Disabled-method checks in callers are repeated while the child runs.
     """
-    if method not in {"epex", "timestral", "timestral_download"}:
+    if method not in {"epex", "epex_diagnose", "timestral", "timestral_download"}:
         raise ValueError("Onbekende lokale rekenopdracht")
     priority = settings.get("_priority")
     if priority == "history":
@@ -106,7 +112,8 @@ def _run_child(method, payload, settings, timeout):
             cwd=Path(__file__).resolve().parents[1], env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
         import time
-        deadline = time.monotonic() + timeout
+        started = time.monotonic()
+        deadline = started + timeout
         raw = json.dumps(request, allow_nan=False, default=str)
         while True:
             try:
@@ -128,7 +135,9 @@ def _run_child(method, payload, settings, timeout):
         except (ValueError, TypeError):
             raise ValueError("Lokale rekenmodule is gestopt; controleer beschikbare RAM en geïnstalleerde bibliotheken") from None
         if child.returncode or result.get("error"):
-            raise ValueError(result.get("error", "Lokale rekenmodule is mislukt"))
+            raise LocalWorkerError(result.get("error", "Lokale rekenmodule is mislukt"), result.get("detail"))
+        if "_usage" in settings and "_usage" in result:
+            settings["_usage"].update(result.pop("_usage"), elapsed_s=round(time.monotonic() - started, 3))
         return result
 
 

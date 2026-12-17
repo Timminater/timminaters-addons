@@ -177,16 +177,53 @@ def model_weather(snapshot: Mapping[str, Any], *, start: datetime | None = None)
     return result
 
 
-def fetch_regional_weather(profile, latitude, longitude, now, data_dir):
+def fetch_regional_weather(profile, latitude, longitude, now, data_dir, *, research=False):
     """One batch for the grid. 35 past days permit Timestral weather context."""
     from .weather_regions import locations
     from .weather_cache import cached_json
     points=locations(profile,latitude,longitude)
+    fields = 'shortwave_radiation,wind_speed_10m,temperature_2m'
+    if research:
+        fields += ',wind_speed_80m,wind_speed_100m,pressure_msl,relative_humidity_2m'
     query=urllib.parse.urlencode({'latitude':','.join(str(p[1]) for p in points),
-        'longitude':','.join(str(p[2]) for p in points),'hourly':'shortwave_radiation,wind_speed_10m,temperature_2m',
+        'longitude':','.join(str(p[2]) for p in points),'hourly':fields,
         'past_days':35,'forecast_days':8,'timezone':'UTC','wind_speed_unit':'ms'})
-    data,fetched=cached_json(OPEN_METEO_URL+'?'+query,data_dir)
-    return _regional_snapshot(data,points,profile,datetime.fromtimestamp(fetched,UTC),now)
+    try:
+        data,fetched=cached_json(OPEN_METEO_URL+'?'+query,data_dir)
+    except ValueError as exc:
+        # The shared HTTP client sanitises upstream errors and enforces the cooldown.
+        if research and 'HTTP 400' in str(exc):
+            return fetch_regional_weather(profile, latitude, longitude, now, data_dir)
+        raise
+    snapshot = _regional_snapshot(data,points,profile,datetime.fromtimestamp(fetched,UTC),now)
+    if research:
+        snapshot['_research'] = regional_inputs(data, snapshot)
+    return snapshot
+
+
+def regional_inputs(data, snapshot):
+    """Keep the original forecast by location, excluding repeated weeks of past weather."""
+    variables = {'shortwave_radiation': ('W/m²','W/m2'), 'wind_speed_10m': ('m/s',),
+                 'temperature_2m': ('°C',), 'wind_speed_80m': ('m/s',), 'wind_speed_100m': ('m/s',),
+                 'pressure_msl': ('hPa',), 'relative_humidity_2m': ('%',)}
+    first = parse_dt(snapshot['observed_at']).replace(minute=0, second=0, microsecond=0)
+    locations = []
+    for location, payload in zip(snapshot['locations'], data if isinstance(data, list) else [data]):
+        hourly = payload['hourly']
+        units = payload['hourly_units']
+        cutoff = first.strftime('%Y-%m-%dT%H:%M')
+        indices = [i for i, t in enumerate(hourly['time']) if isinstance(t, str) and t[:16] >= cutoff]
+        values = {}
+        for field, accepted in variables.items():
+            row = hourly.get(field)
+            if units.get(field) not in accepted or not isinstance(row, list):
+                continue
+            values[field] = [row[i] if i < len(row) and type(row[i]) in (int,float)
+                             and math.isfinite(row[i]) else None for i in indices]
+        locations.append({**location, 'time_utc': [hourly['time'][i] for i in indices],
+                          'values': values, 'units': {field: units[field] for field in values}})
+    return {'source': 'open_meteo', 'profile': snapshot['profile'],
+            'observed_at': snapshot['observed_at'], 'locations': locations}
 
 
 def _regional_snapshot(data,points,profile,observed,now,coverage_end=None):

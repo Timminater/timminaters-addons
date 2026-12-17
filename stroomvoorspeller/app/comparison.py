@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from .methods import METHODS, adaptive_forecast, timestral_forecast, epex_forecast, configured_version
 from .model import forecast_quarters
 from .storage import utc_iso
+from .timestral_presets import effective_configuration
 
 UTC = timezone.utc
 HORIZONS = {f"{low}-{low+24}u": (low, low+24) for low in range(0,168,24)}
@@ -45,7 +46,7 @@ def comparison(service, *, mode="live", horizon="all", selected=None, days=45, i
     truth = (service.store.published_quarters(service._archive_entity(entity, settings), now, since=since)
              if entity and (include_details or selected) else {})
     statuses = service.store.source_statuses()
-    result = {"active_method": settings["active_method"], "unit": settings["tariff_unit"],
+    result = {"active_method": settings["active_method"], "unit": settings["tariff_unit"] or "EUR/kWh",
               "methods": [], "history_job": dict(service._history_job),
               "historical_notice": "Historische reconstructies tonen per methode de laatst opgeslagen modelvariant in deze periode. Die kan afwijken van de actieve instellingen. Epex gebruikt gereconstrueerde historische weerdata.",
               "pairing_notice": "Gepaarde MAE gebruikt dezelfde uitgiftetijd en doelkwartieren van ingeschakelde methoden met resultaten."}
@@ -65,7 +66,12 @@ def comparison(service, *, mode="live", horizon="all", selected=None, days=45, i
     for method, label in METHODS.items():
         if method not in settings["forecast_methods"] and method not in selected:
             continue
-        if method == "timestral": label = f"Timestral-{settings['timestral_model']}" + (" · weekendinfo" if settings["timestral_calendar"] else " · zonder kalender") + (" · met weer" if settings["timestral_weather"] else " · zonder weer")
+        if method == "timestral":
+            effective = effective_configuration(settings)
+            label = f"Timestral-{settings['timestral_model']}"
+            if not effective["_timestral_improved"]:
+                label += " · weekendinfo" if effective["timestral_calendar"] else " · zonder kalender"
+                label += " · met weer" if settings["timestral_weather"] else " · zonder weer"
         item = {"id": method, "label": label, "enabled": settings["forecast_methods"].get(method, False),
                 "status": statuses.get("method:" + method, {}), "historical_supported": True}
         for mode in maps:
@@ -217,6 +223,8 @@ def _comparison_label(method, mode):
             label = f"Timestral-{size}{calendar}{weather}"
         if score.get("weather_reconstruction"):
             label += " · archiefweer"
+    if ":solar-wind-correction-1" in version:
+        label += " · zon en wind met correctie"
     return label
 
 
@@ -295,7 +303,7 @@ def _history_worker(service, settings, entity, rows, now, methods, horizon_hours
             from .weather import fetch_weather_context
             try:
                 weather_context=fetch_weather_context(settings["weather_region"],settings["latitude"],settings["longitude"],
-                    issues[0]-timedelta(days=min(35,settings["timestral_context_days"])),issues[-1]-timedelta(hours=12),
+                    issues[0]-timedelta(days=min(35,effective_configuration(settings)["timestral_context_days"])),issues[-1]-timedelta(hours=12),
                     now,service.store.data_dir,service._stop)
             except Exception as exc:
                 job["errors"].append({"method":"historisch weer","message":str(exc)})
@@ -357,6 +365,8 @@ def _history_worker(service, settings, entity, rows, now, methods, horizon_hours
                     identity = json.dumps([inputs, run.model_version, utc_iso(issue)], sort_keys=True, default=str)
                     run_id = "historical-" + hashlib.sha256(identity.encode()).hexdigest()
                     inputs["reconstructed_at"] = utc_iso(now)
+                    if method == "epex" and getattr(run, "epex_evidence", None):
+                        inputs["epex_evidence"] = run.epex_evidence
                     service.store.save_forecast(run_id, issue, run.model_version, "historische reconstructie",
                         [*run.reasons, "Huidig prijsarchief; oorspronkelijke prijspublicatievintages kunnen ontbreken"], inputs,
                         [asdict(point) for point in run.points])

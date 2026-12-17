@@ -3,8 +3,8 @@ from datetime import datetime,timedelta,timezone
 import math
 
 
-def validate_covariates(rows,context,horizon):
-    if not isinstance(rows,list) or len(rows)!=3: raise ValueError('Timestral vereist drie weerreeksen')
+def validate_covariates(rows,context,horizon,*,count=3):
+    if not isinstance(rows,list) or len(rows)!=count: raise ValueError(f'Timestral vereist {count} weerreeksen')
     for row in rows:
         if not isinstance(row,list) or len(row)!=context+horizon: raise ValueError('Onjuiste lengte van Timestral-weer')
         if any(v is not None and (type(v) not in (int,float) or not math.isfinite(v)) for v in row):
@@ -34,10 +34,11 @@ def weather_covariates(snapshot,begin,context,horizon,issue,settings):
             raise ValueError('Gereconstrueerd archiefweer is uitsluitend voor de juiste historische uitgifte toegestaan')
     elif observed>issue+timedelta(minutes=5) or issue-observed>timedelta(hours=6):
         raise ValueError('Geen passende weersverwachting van rond deze uitgifte; historische weerdata wordt niet verzonnen')
-    keys=('solar_wm2','wind_ms','temp_c');rows=[[],[],[]]
+    keys=('solar_wm2','wind_ms') if settings.get('_timestral_improved') else ('solar_wm2','wind_ms','temp_c')
+    rows=[[] for _ in keys]
     for i in range(context+horizon):
         stamp=(begin+i*timedelta(minutes=15)).astimezone(timezone.utc).replace(minute=0,second=0,microsecond=0).isoformat().replace('+00:00','Z')
         values=(snapshot.get('hourly') or {}).get(stamp,{})
         for row,key in zip(rows,keys):row.append(values.get(key))
-    validate_covariates(rows,context,horizon)
+    validate_covariates(rows,context,horizon,count=len(keys))
     return rows

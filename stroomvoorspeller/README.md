@@ -1,100 +1,48 @@
 # Stroomvoorspeller voor Home Assistant
 
-Een lokale Home Assistant App met een eigen Ingress-pagina voor bekende en voorspelde kwartierprijzen. De App leest de Home Assistant Core API, kan weersverwachtingen van Open-Meteo en historische Nederlandse marktprijzen van [Fraunhofer Energy-Charts](https://www.energy-charts.info/api.html?c=NL&l=en) ophalen, en bewaart keuzes, prijsarchief, invoersnapshots en modeluitkomsten op de installatie zelf onder `/data`. Er is geen apparaatbediening.
+Bekijk bekende en verwachte Nederlandse stroomprijzen per kwartier. De add-on draait lokaal in Home Assistant. Hij haalt prijs- en weergegevens op, bewaart de historie op je installatie en berekent de prognose op je eigen apparaat.
 
-![Stroomvoorspeller in Home Assistant met kwartierprijsgrafiek (1920 × 1080)](docs/screenshot-1080p.png)
+![Stroomvoorspeller in Home Assistant](docs/screenshot-1080p.png)
 
-## Bron en status
+## Installeren
 
-De rekenregels zijn geïnspireerd door [`Mr-MIle/stroomvoorspeller` op commit `175a0ed975c409fbf9329a62687a7952ee745514`](https://github.com/Mr-MIle/stroomvoorspeller/commit/175a0ed975c409fbf9329a62687a7952ee745514). De gebruikte v4-berekeningen zijn voor deze App opnieuw geïmplementeerd en met vaste referentiegevallen vergeleken. Kwartierprijzen uit een gekozen tariefsensor zijn een andere doelgrootheid dan kale EPEX-prijzen in EUR/MWh. De methode en beperkingen staan in [MODEL.md](docs/MODEL.md).
+Voeg `https://github.com/Timminater/timminaters-addons` toe als repository in de Home Assistant-appwinkel. Vernieuw de winkel en kies **Stroomvoorspeller**. Open de pagina vanuit de zijbalk. Home Assistant verzorgt de toegang via Ingress.
 
-Een prognose blijft **voorlopig** tot er minstens 35 dagen met 95% kwartierdekking én zeven volwassen dagelijkse voorspellingsruns met bruikbare evaluatie zijn. Een dagelijkse run vereist ten minste 92 van de eerste 96 voorspelde kwartieren met werkelijke prijs en een causale basislijn. Daarna heet de reeks **lokaal geëvalueerd** en toont de pagina de gemeten fout; dit is geen nauwkeurigheidsgarantie. De oorspronkelijke modelmarge is indicatief. Een aparte empirische kwartierband verschijnt pas nadat ook de kalibratie- en holdoutgrenzen zijn gehaald.
+## Instellen en gebruiken
 
-## Installatie en lokale bouw
+1. Kies bij **Instellingen → Stroomprijzen** een kwartiertarief uit Home Assistant of de Nederlandse marktprijs van Energy-Charts. Controleer het belastingveld en de gekozen eenheid. [Prijsbronnen en tariefcomponenten](docs/PRICES.md)
+2. Kies bij **Voorspelling** welke methoden rekenen en welke methode het overzicht levert. Timestral gebruikt een model dat je na bevestiging downloadt. EpexPredictor gebruikt de Nederlandse marktprijs en vereist **Weersverwachting**. Voor een Home Assistant-tarief vraagt Epex om een bevestigde omrekening. [Installatie, weer en rekenmethoden](docs/METHODS.md)
+3. Bekijk het prijsverloop en kies onder **Goedkoopste momenten** een blok van 1, 2, 3 of 5 uur. Bekende prijzen en voorspellingen zijn herkenbaar in de grafiek. De getoonde onzekerheidsband is indicatief.
+4. Met **Bereken nu** laat je de ingeschakelde methoden opnieuw rekenen. Onder **Geavanceerd** stel je het controle-interval en het aantal rekenthreads in. Een automatische controle kan bestaande resultaten hergebruiken.
 
-Voeg `https://github.com/Timminater/timminaters-addons` toe als repository in de Home Assistant App-winkel. Vernieuw de winkel, kies **Stroomvoorspeller** en installeer of werk de App bij. De repository verwijst naar de versiegebonden multi-architectuurimage `ghcr.io/timminater/addon-stroomvoorspeller:0.2.13`. Controleer vóór installatie dat de GitHub Actions-build voor deze versie is geslaagd en de image publiek beschikbaar is. Dit document voert geen installatie in een live Home Assistant uit.
+Timestral en EpexPredictor rekenen onafhankelijk. De actieve methode levert de getoonde voorspelling en de optionele prijs- en statusentiteiten via MQTT. Bij een bron- of modelprobleem zie je de fout en de laatste geslaagde berekening.
 
-De Dockerfile is ook los te bouwen:
+Timestral gebruikt met weer standaard zon, wind, weekenddagen en maximaal 28 dagen prijshistorie. Vanaf overmorgen komt er overdag een wind- en weekendcorrectie bij. **Oorspronkelijk** blijft beschikbaar onder **Geavanceerd**. De keuze geldt voor alle vier modelgroottes en verandert de modelbestanden op schijf niet.
+
+## Mijn voorspelling en Modellen vergelijken
+
+Onder **Analyse → Mijn voorspelling** zie je hoe goed je actieve methode het eerder deed. Klik een dag aan om de voorspelde prijzen naast de later gepubliceerde tarieven te bekijken. Je kunt ook zien hoeveel het gekozen goedkope blok in werkelijkheid afweek van het goedkoopst beschikbare blok.
+
+Met **Modellen vergelijken** start je op eigen verzoek een afzonderlijke vergelijking. Kies meerdere modellen, een periode en een termijn. De app toont vooraf wat kan worden berekend en of een modeldownload nodig is. Vergelijk prijsfouten, rekentijd, processortijd, geheugen en de keuze van goedkope uren. [Meetmethode en uitleg bij de resultaten](docs/VERGELIJKEN.md)
+
+## Data en opslag
+
+Onder **Data & opslag** kun je bestanden bekijken, onderzoeksbronnen instellen, gegevens exporteren en lokale resultaten opruimen. NED, aanvullende verwachtingen van Energy-Charts en extra weergegevens dienen voor onderzoek. De opslagcontrole begint wanneer je dit tabblad opent.
+
+De database staat in `/share/stroomvoorspeller`. De app zet een oud formaat bij de start gecontroleerd om. Er is tijdelijk schijfruimte nodig voor de omzetting. De analyse-export is een ZIP voor onderzoek en bevat onder meer prijzen, prognoses en beschikbare onderzoeks- en vergelijkingsgegevens. [Opslag, export en back-ups](docs/DATA.md)
+
+## Lokale ontwikkeling
+
+Bouw de Docker-image vanuit deze map.
 
 ```sh
 docker build -t stroomvoorspeller-ha-app:local .
 ```
 
-In productie verzorgt Supervisor de toegang via Ingress op containerpoort 8099. Er is geen hostpoort ingesteld. Alleen beheerders zien de zijbalkpagina. `homeassistant_api: true` geeft de App toegang tot de officiële Supervisor-proxy. De backend gebruikt daarvan uitsluitend GET-verzoeken.
-
-## Gebruik
-
-1. Open na installatie de pagina **Stroomvoorspeller** in de Home Assistant-zijbalk.
-2. Kies een tariefsensor. `sensor.zonneplan_current_quarter_hourly_electricity_tariff` is alleen een voorstel; de App controleert of de sensor op deze installatie bestaat.
-3. Controleer prijsveld en eenheid. Als de sensor geen eenheid meelevert, kies die expliciet. De App leidt de eenheid nooit uit de getalsgrootte af.
-4. Kies het weergebied: Nederland (vier punten, standaard), Nederland en buurlanden (tien punten), of één lokale locatie. Voor die laatste optie kun je de voorgestelde Home-locatie controleren en opslaan. Epex gebruikt zijn eigen regionale Open-Meteo-data. Timestral en Epex zijn de beschikbare methoden. Timestral-weer is een afzonderlijke, standaard uitgeschakelde optie.
-5. Bekijk de horizontaal scrollbare tijdlijn met alle bekende en voorspelde kwartieren, de kwartiertabel, goedkoopste aaneengesloten vensters en het kwaliteitsblok. Een rode stippellijn markeert de huidige tijd. De grafiek begint bij nul, behalve wanneer negatieve prijzen of modelmarges voorkomen. Wijs een balk aan, gebruik het toetsenbord of tik erop om tijd, prijs en eventuele indicatieve marge te zien.
-6. Gebruik **Bereken nu** voor een directe nieuwe modelrun. Onder **Instellingen** kies je het automatische controle- en berekeninterval: 5, 15, 30, 60 of 120 minuten. Bij een automatische cyclus rekent het model alleen opnieuw wanneer de invoer is veranderd. De Open-Meteo-bron blijft maximaal één keer per uur bevraagd.
-
-Het aparte tabblad **Analyse** vergelijkt bewaarde prognoses met later gepubliceerde kwartiertarieven. Een dag vooruit gepubliceerd tarief telt mee zodra de app het ontvangt, ook als het kwartier zelf nog in de toekomst ligt. Het toont de fout per voorspelhorizon en recente kwartierparen. De analyse kiest per lokale dag één uitgegeven run, zodat een automatische run om de vijf minuten niet tientallen keren dezelfde dag laat meetellen. Nog niet gepubliceerde prijzen worden niet ingevuld. Een empirische band verschijnt pas wanneer voldoende eerdere, afzonderlijke dagen beschikbaar zijn; de getoonde dekking wordt op later uitgegeven voorspellingen gemeten. Tot dan blijft de grafiekmarge expliciet indicatief. De afzonderlijke rijpingscontrole voor historische, afgelopen kwartieren blijft strenger.
-
-Optioneel kunnen **Home Assistant-entiteiten via MQTT** worden ingeschakeld in Instellingen. Hiervoor zijn een bereikbare MQTT-broker en de MQTT-integratie nodig. De app gebruikt de Supervisor MQTT-service en publiceert alleen prijs- en statusinformatie; apparaatbediening blijft buiten de app. Zonder broker blijft de prognosepagina werken en worden geen MQTT-entiteiten aangemaakt.
-
-Bij uitval toont de App bewaarde prijzen met een verouderingsmelding. Een entiteitswissel wist het oude archief niet; de reeksen blijven per entiteit gescheiden. Alleen werkelijk bekende kwartieren komen in het kwartierarchief. Uurgemiddelden worden nooit opgesplitst in vier zogenaamde waarnemingen.
-
-De tariefbron en kwartiersensor staan bij bestaande installaties onder **Prijsbron en tarief aanpassen**. Ze bepalen welke prijs de prognose voorspelt. De opgeslagen uitkomsten van oudere methoden blijven beschikbaar in de analyse-export. De vier modelgroottes zijn lokaal met gelijke invoer vergeleken. [Meetresultaten en methode](docs/METHODS.md#lokale-vergelijking-van-de-vier-timestral-modellen)
-
-Je kunt nu ook **Energy-Charts Nederland** als zelfstandige marktbron kiezen, zonder Zonneplan-integratie. Kies kale EUR/kWh of configureer een gedateerde all-in afnameprijs; bron, componenten en geldigheidsdatums krijgen aparte archief- en modelidentiteiten. De bestaande Home Assistant-entiteit blijft beschikbaar. Zie [Prijsbron en tariefcomponenten](docs/PRICES.md) voor de instellingen-API, bronvermelding en MQTT-sensoren.
-
-## Ontwikkelcontrole
-
-Gebruik een repository-lokale basetemp:
+Gebruik voor lokale tests een tijdelijke map in de repository.
 
 ```sh
-python -c "from pathlib import Path; Path('.pytest-tmp').mkdir(exist_ok=True)"
-pytest --basetemp .pytest-tmp/DEV-003 tests
+pytest --basetemp .pytest-tmp/stroomvoorspeller tests
 ```
 
-De point-in-time evaluatie in `app/backtest.py` rekent met bewaarde invoersnapshots. Zij mag geen achteraf gemeten weer als modelinvoer gebruiken. Zonder voldoende volwassen lokale data rapporteert de App geen bewezen nauwkeurigheid.
-
-Na opbouw van het archief kunnen de fouten per horizon lokaal worden bekeken:
-
-```sh
-python -m app.backtest --data-dir /data --entity-id sensor.zonneplan_current_quarter_hourly_electricity_tariff --price-field tax_included --tariff-unit EUR/kWh
-```
-
-De uitvoer bevat MAE en bias over alle gerealiseerde voorspellingen (`n`). Vergelijk `paired_model_mae` met `baseline_mae`: beide gebruiken precies de `paired_n` kwartieren waarvoor ook een causale basislijn bestaat. Waar berekenbaar vergelijken `window_regret` en `baseline_window_regret` de vensterkeuzes op dezelfde gerealiseerde kwartieren. `band_coverage` blijft leeg zolang er geen lokaal gekalibreerde kwartierband is.
-
-## Herkomst en privacy
-
-Zie [architectuur](docs/ARCHITECTUUR.md), [model en afwijkingen](docs/MODEL.md) en de [officiële communicatie](https://developers.home-assistant.io/docs/apps/communication/) en [App-configuratie](https://developers.home-assistant.io/docs/apps/configuration/) van Home Assistant. Deze App gebruikt geen GitHub Actions, Vercel, publieke `ha.json` of opslag van persoonsgegevens buiten de installatie. Bij keuze voor Open-Meteo verlaten alleen de gekozen coördinaten en de benodigde weerquery de installatie.
-
-## Rekenmethoden en historische vergelijking
-
-Onder Instellingen kun je **Lokaal adaptief**, **Oorspronkelijke v4**,
-**EpexPredictor NL** en **Timestral** afzonderlijk in- of uitschakelen.
-Alleen Lokaal adaptief staat standaard aan. Kies één actieve methode voor de
-grafiek en MQTT; ingeschakelde alternatieven bewaren hun eigen prognoses.
-
-Onder Analyse vergelijk je live resultaten en kun je beschikbare bestaande
-kwartierhistorie handmatig laten terugrekenen, zonder historische en live scores
-te vermengen. Alle methoden rekenen in de add-on. Timestral biedt keuze uit 5M, 28M, 123M en 209M (nieuwe installaties: 28M; bestaande 209M behouden) en vereist een afzonderlijk bevestigde modeldownload; er is geen externe rekenservice nodig.
-Zie [methoden, resourcebeheer en historische tests](docs/METHODS.md) voor installatie,
-tariefomrekening, beperkingen en licenties.
-
-
-De leverancierskeuze bevat 25 lokale tariefvoorstellen uit [Tweakers, eerste post](https://gathering.tweakers.net/forum/list_messages/2049754), peildatum 4 augustus 2026. Zowel EpexPredictor naar HA als Energy-Charts all-in gebruikt dezelfde opslagen inclusief btw. Controleer je contract; componenten, toepassingsperiode en Eigen tarief worden toegelicht in [PRICES.md](docs/PRICES.md). Bestaande opgeslagen componenten blijven behouden.
-
-
-Onder **Opslag** zie je hoeveel ruimte database, modellen en cache gebruiken. Je kunt oude gegevens op leeftijd verwijderen, de Epex-cache legen en ongebruikte Timestral-modellen verwijderen. Via **Download analyse-export (ZIP)** kun je prijzen, prognoses en modelinformatie lokaal downloaden om zelf te delen voor onderzoek naar betere voorspellingen. De export verwijdert tokens, coördinaten en oorspronkelijke entiteitsnamen. Zie [opslag en export](docs/DATA.md) voor inhoud, beperkingen en API.
-
-
-Lokaal adaptief v2 valideert voor de horizon 24–48 uur ook de mix met v4 op eerdere voorspelfouten. De historische test rekent nu 48 uur door en toont resultaten per horizon. Zie [modelonderbouwing en beperkingen](docs/METHODS.md#lokaal-adaptief-v2-gevalideerde-mix-voor-2448-uur); het gemeten voordeel uit één export moet nog live worden bevestigd.
-
-
-**Overzicht** toont de geselecteerde methode en de daadwerkelijk getoonde modelversie bij de grafiek. Goedkoopste momenten zijn altijd zichtbaar, met weekdag bij begin- en eindtijd. Aanvullende bron- en kwaliteitsdetails zijn uitklapbaar. **Analyse** vergelijkt live of historische prestaties met foutbalken, tarieflijnen en dagelijkse fouten; kies methoden, periode en horizon. De grafieken gebruiken dezelfde uitgiftetijd en doelkwartieren. Ontbrekende gemeenschappelijke resultaten worden zichtbaar gemeld. Opslag en export staan op **Data & opslag**.
-
-Timestral krijgt standaard expliciete zaterdag/zondag-informatie in Nederlandse tijd. De optie is onder Instellingen uit te zetten voor vergelijking met de oorspronkelijke prijsreeksvariant. Dit is geen vaste weekendkorting of garantie op lagere/betere tarieven. De score- en kalibratiereeksen blijven gescheiden. Zie [Timestral-weekendinformatie en modelvergelijking](docs/METHODS.md#weekendinformatie-en-visuele-modelvergelijking).
-
-De historische tabel en grafiekfilters onderscheiden nu elke voorspelddag tot zeven dagen vooruit. Kies bij **Test bestaande historie** tussen 7 dagen (meer rekenwerk, minimaal 21 dagen archief) en de lichtere 48 uur (minimaal 16 dagen). Voor dag 3–7 is een nieuwe zevendaagse test nodig. De weerinvoer verschilt per methode; zie [weerlocaties per methode](docs/METHODS.md#weerlocaties-per-methode).
-
-Vanaf 0.2.11 zijn meerdere weerpunten instelbaar onder **Weersverwachting → Weergebied**. De Europese optie voegt Duitsland, België, Frankrijk, Denemarken en het Verenigd Koninkrijk toe. Meer locaties geven extra invoer, geen garantie op betere scores. **Geef Timestral regionale weerinformatie** voegt historische en toekomstige zon, wind en temperatuur toe; standaard uit voor vergelijking en minder rekenwerk. Actuele Open-Meteo-datasets worden minimaal drie uur hergebruikt, met een gedeeld blijvend budget en afkoeling bij bronfouten. Zie [weerlocaties per methode](docs/METHODS.md#weerlocaties-per-methode).
-
-Vanaf 0.2.12 kan **Test bestaande historie → Weer voor historische test** ontbrekend weer voor 1, 4 of 10 punten uit oude GFS-modelruns ophalen. Dat levert direct een herkenbare reconstructie met archiefweer op, zonder eerst zelf weken aan verwachtingen te verzamelen. Kies **Alleen destijds opgeslagen verwachtingen** voor de oorspronkelijke snapshotvariant. Archiefscores blijven gescheiden van live prestaties; het archiefmodel kan afwijken van de oorspronkelijke live bron. Ook de lege live weercache na wisselen van gebied is hersteld.
-
-De database staat vanaf 0.2.14 buiten de appdata in `/share/stroomvoorspeller`. Zie [opslag en back-ups](docs/DATA.md) voor migratie en herstel.
+[Architectuur](docs/ARCHITECTUUR.md) · [Historische modelcode en herkomst](docs/MODEL.md)

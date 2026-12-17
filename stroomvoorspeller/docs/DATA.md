@@ -1,83 +1,77 @@
-# Opslag beheren en analysegegevens exporteren
+# Gegevens en opslag
 
-Klik bovenaan op **Opslag** of open **Data & opslag → Opslag en data-export**. De indicator wordt bij het laden en vervolgens ongeveer iedere minuut bijgewerkt; met Vernieuwen kun je zelf opnieuw meten.
+Open **Data & opslag** om te zien hoeveel ruimte de database, modellen en caches gebruiken. De meting begint bij het openen van dit tabblad. **Vernieuwen** vraagt een nieuwe meting op. De onderliggende schijf kan ook bestanden van andere apps bevatten. Back-ups en de add-on-image vallen buiten deze meting.
 
-De app telt bestandsgroottes in de datamap: SQLite-database en WAL/journal, Timestral-modelmappen, Epex-cache en overige bestanden. Symbolische links worden niet gevolgd. Dit is de logische bestandsgrootte, niet een filesystemquotum of de exacte hoeveelheid toegewezen schijfblokken. De add-on-image en Home Assistant-backups buiten de datamap vallen erbuiten. De vrije ruimte geldt voor het hele onderliggende bestandssysteem.
+## Onderzoeksgegevens verzamelen
 
-## Opruimen
+De instellingen staan onder **Data & opslag → Gegevens verzamelen**. Gebruik **Verzamelinstellingen opslaan** om de wijzigingen te bewaren. De bronnen hieronder dienen voor onderzoek. Het tarief, de actieve voorspelmethode en de gewone weersverwachting stel je in onder **Instellingen**.
 
-Elke actie vraagt in de app om bevestiging. Maak eerst een export of Home Assistant-backup van gegevens die je wilt bewaren. De knoppen voeren geen periodiek bewaarbeleid in: dit zijn handmatige acties.
+| Onderzoek | Wat de app bewaart |
+| --- | --- |
+| Nederlandse energiegegevens van NED | Elektriciteitsvraag, zon, wind op land, wind op zee en de afgeleide restvraag, met ophaaltijden en revisietijden |
+| Nederlandse energieverwachtingen van Energy-Charts | De beschikbare landelijke verwachtingen voor vraag, zon en wind, afzonderlijk opgeslagen in MW |
+| Extra weergegevens per locatie | Beschikbare waarden per locatie, waaronder wind op 80 en 100 meter, luchtdruk en luchtvochtigheid, als de weersverwachting aanstaat |
+| Voorspellingen per seizoen vergelijken | Compacte dagscores voor verschillende perioden. Deze instelling staat standaard uit. Tot 400 dagen worden bewaard. Uitzetten wist de dagsamenvattingen |
 
-- **Oudere historie en prognoses verwijderen**: kies hoeveel dagen je wilt bewaren (7–3650, standaard 90). De app toont vooraf aantallen. Kwartierprijzen, prijsrevisies en uurprijzen worden op interval-einde gefilterd; prognoseruns en bronsnapshots op uitgiftetijd. Alleen records strikt ouder dan de UTC-grens worden verwijderd. Prognosepunten verdwijnen met hun run. Instellingen en recentere gegevens blijven behouden. Het prijsarchief werd voorheen niet automatisch gesnoeid; deze knop kan dat nu expliciet doen. Minder historie kan training, kalibratie en vergelijking beperken.
-- **Epex-cache legen**: verwijdert alleen `/data/models/epex`. Epex moet bij een volgende run opnieuw gegevens ophalen en trainen. De ingebouwde modelcode blijft beschikbaar.
-- **Ongebruikte Timestral-modellen verwijderen**: verwijdert de bekende modelmappen van varianten die niet als `timestral_model` zijn opgeslagen. Het gekozen model blijft behouden, ook als Timestral uit staat. Opnieuw gebruiken van een verwijderde variant vereist een handmatig bevestigde download.
+Voor NED zet je de bron aan. Plak de API-sleutel in het veld dat verschijnt. Met **Sleutel testen** controleer je de toegang tot de vier prognosereeksen zonder de sleutel op te slaan. Sla daarna de verzamelinstellingen op. Een lege invoer laat een eerder opgeslagen sleutel intact wanneer je de bron opnieuw inschakelt. De sleutel blijft in de privéopslag van de add-on. [NED API-sleutel aanvragen](https://ned.nl/nl/api)
 
-Tijdens een berekening, historische test of modeldownload wordt opruimen geweigerd. Databasewrites zijn vergrendeld tijdens verwijderen en verkleinen; nieuwe historische tests en downloads kunnen niet tegelijk starten. SQL-verwijderingen worden eerst gecommit; daarna proberen checkpoint en VACUUM de vrije databasepagina's terug te geven aan het bestandssysteem. Als verkleinen niet lukt, meldt de app expliciet dat de records wel verwijderd zijn maar de database nog niet verkleind is. Een bron kan recent verwijderde prijzen bij een volgende synchronisatie opnieuw ophalen; de knop verandert de broninstellingen niet.
+De app probeert NED ongeveer elke drie uur bij te werken. Na een mislukte aanvraag wacht hij minstens dertig minuten voor een nieuwe poging. Energy-Charts wordt per reeks ongeveer elke zes uur bijgewerkt. Opeenvolgende opnamen blijven afzonderlijk beschikbaar. Het lokale ophaaltijdstip bepaalt vanaf wanneer een opname bruikbaar is voor een reconstructie. Bij Energy-Charts toont de opslagpagina hoeveel kwartieren al een verwachting hadden vóór prijspublicatie. [Energy-Charts API van Fraunhofer ISE](https://api.energy-charts.info/)
 
-## Bestaande database compact kopiëren
+Prijsgegevens blijven beschikbaar totdat je ze zelf opruimt. Voorspelruns en bronopnamen worden standaard 180 dagen bewaard. Vergelijkingstaken hebben een eigen lokale database en kunnen afzonderlijk worden verwijderd.
 
-Bij het opstarten controleert de add-on of de database al het compacte formaat gebruikt. Bij een oudere database kan het opstarten enkele minuten duren. De add-on controleert de compacte kopie en vervangt daarna het oorspronkelijke databasebestand in één stap. Na succes blijft alleen het compacte actieve bestand over. Bij onvoldoende vrije schijfruimte of een mislukte controle start de add-on met het oorspronkelijke bestand en verschijnt de reden in het logboek.
+## Automatische omzetting van bestaande databases
 
-Voer vanuit de map `stroomvoorspeller` het volgende uit op een consistente databasekopie:
+De hoofdopslag staat op `/share/stroomvoorspeller/stroomvoorspeller.sqlite3`. Instellingen, opgebouwde prijsreeksen en opgeslagen prognoses blijven bij een update bewaard.
 
-```shell
+Bij de eerste start met een ouder formaat maakt de add-on een compacte kandidaat op dezelfde schijf. Hij bewaart herhaalde rungegevens eenmaal en comprimeert bronopnamen zonder verlies. Daarna controleert hij alle omgezette gegevens, verwijzingen en de SQLite-integriteit. Alleen na een geslaagde controle vervangt de add-on het actieve bestand. Dit kan enkele minuten duren. De add-on houdt bij succes geen extra oude database op dezelfde schijf.
+
+Bij onvoldoende vrije ruimte of een fout blijft het oorspronkelijke bestand in gebruik. De reden staat in het logboek. Na een nieuwe start kan de omzetting opnieuw worden geprobeerd. Oudere software kan het nieuwe formaat niet schrijven. Voor teruggaan naar een oudere versie gebruik je een back-up van vóór de omzetting.
+
+De gedeelde database bevat ook de instellingen. Controleer bij een Home Assistant-back-up of de sharemap is inbegrepen. De losse add-on-back-up bevat deze database niet. Eventueel kun je veilig een kopie maken terwijl de add-on is gestopt. Voor oudere installaties zoekt de add-on bij de eerste start naar een database in de oude media- of privémappen als het bestand in de sharemap ontbreekt.
+
+Een beheerder kan een consistente kopie offline omzetten.
+
+```sh
 python -m app.compact_database /pad/naar/stroomvoorspeller.sqlite3 /pad/naar/nieuwe-map
 ```
 
-SQLite neemt gecommitteerde WAL-wijzigingen mee als het bijbehorende WAL-bestand naast de bron staat. De opdracht leest uit één momentopname en bouwt rechtstreeks een compact bestand in de nieuwe map. Ze controleert de omgezette invoer, de voorspelpunten en de SQLite-integriteit. Reken op vrije ruimte voor het compacte resultaat en tijdelijke SQLite-bestanden. Stop de add-on vóór een omzetting die je als nieuwe productiedatabase wilt gebruiken, zodat er na de momentopname geen nieuwe runs achterblijven. Bewaar het oorspronkelijke bestand als herstelkopie.
+Bewaar een eventuele SQLite-WAL naast de bronkopie. Verifieer het resultaat en stop de add-on voordat je handmatig een database vervangt.
 
 ## Analyse-export
 
-Kies een periode van 1–3650 dagen of **Alle bewaarde gegevens**. Klik daarna op **Download gegevens (ZIP)**. De app schrijft de bestanden regel voor regel naar een tijdelijke ZIP op schijf. Je browser downloadt het bestand rechtstreeks. Grote exports kosten extra tijd en tijdelijk schijfruimte.
+Open **Gegevens exporteren** en kies 1–3650 dagen of **Alle bewaarde gegevens**. **Download ZIP** stelt de ZIP lokaal samen en toont de voortgang. De browser haalt het bestand op via dezelfde Home Assistant-pagina. Een grote export heeft tijdelijk schijfruimte nodig. Er is geen vaste grens van 32 MiB.
 
-De ZIP bevat:
+| Bestand in de ZIP | Inhoud |
+| --- | --- |
+| `quarter_prices.jsonl`, `quarter_price_revisions.jsonl` en `hourly_history.jsonl` | Prijzen, inclusief maximaal 90 extra dagen vóór de gekozen prognoseperiode als die beschikbaar zijn. Observatie- en publicatietijden blijven behouden. |
+| `forecast_runs.jsonl` en `forecast_points.jsonl` | Uitgifte, modelversie, bron, doelkwartieren, prognose en beschikbare onder- en bovengrenzen. Historische reconstructies zijn als zodanig herkenbaar. |
+| `research_forecasts.jsonl` en `weather_by_location.jsonl` | Opgeslagen bronnen voor onderzoek, met tijdstempels en eenheden als ze beschikbaar zijn. |
+| `model_comparisons.jsonl` | Voorspellingen uit losse vergelijkingen en beschikbare metingen van rekengebruik. |
+| `settings.json`, `manifest.json` en `README.txt` | Geselecteerde actuele instellingen, periode, aantallen en informatie voor koppeling van de bestanden. |
 
-- `quarter_prices.jsonl`, `quarter_price_revisions.jsonl`, `hourly_history.jsonl`: prijsdata vanaf het begin van de prognoseperiode **plus 90 dagen eerdere invoerhistorie**. Observatie- en publicatietijden blijven behouden, zodat gegevens die toen nog niet bekend waren herkenbaar blijven.
-- `forecast_runs.jsonl`: uitgiftetijd, modelversie, methode, live/historische status, prijsveld, eenheid, reeks-ID en de relevante numerieke weerinvoer met tijdstippen. Historische runs blijven als historische reconstructie herkenbaar.
-- `forecast_points.jsonl`: prognose en eventuele onder-/bovengrens per doelkwartier, gekoppeld via `run_id`.
-- `settings.json`: uitsluitend geselecteerde actuele tarief- en modelinstellingen; geen volledige configuratiedump. Dit is geen historie van instellingen.
-- `manifest.json`: exportschema, periode, aantallen en beperkingen.
-- `README.txt`: koppel- en interpretatie-instructies.
+Sleutels, tokens, locatiecoördinaten, originele sensor-ID's, ruwe trainingstabellen van Epex en modelgewichten blijven buiten de ZIP. Reeks-ID's komen binnen dezelfde export overeen. Een andere export gebruikt nieuwe ID's. Let bij delen op persoonlijke patronen in prijzen en weer. De export gaat nergens automatisch heen en is bedoeld voor analyse. Gebruik voor herstel een database- of Home Assistant-back-up.
 
-Reeks-ID's vervangen de oorspronkelijke entiteitsnamen met per-export gezouten hashes. Dezelfde reeks heeft binnen één export dezelfde ID; IDs van verschillende exports zijn niet onderling vergelijkbaar. Prognoseruns gebruiken dezelfde geanonimiseerde archiefidentiteit als de prijsdata. Coördinaten, weerentiteiten, tokens, URL's uit foutmeldingen, ruwe bronantwoorden, complete instellingen, per-run gecomprimeerde ruwe invoerhistorie en modelgewichten worden niet opgenomen. Relevante weerinvoer wordt op toegestane numerieke velden gefilterd. Prijs- en weerpatronen kunnen nog persoonlijke informatie bevatten; beoordeel daarom zelf met wie je deelt.
+Voor reproduceerbaar onderzoek mag een model alleen prijzen en voorspellingen krijgen die bij de oorspronkelijke uitgifte beschikbaar waren. Gebruik hiervoor de revisies en de ophaaltijd van bronopnamen.
 
-Er wordt niets automatisch verstuurd. Upload de ZIP zelf in de chat om voorspelfouten te laten onderzoeken. De export is bedoeld voor analyse en vormt geen herstelbare Home Assistant-backup. Eerder verwijderde data kan niet worden geëxporteerd; volledige reconstructie van oude modelruns is niet altijd mogelijk.
+## Opruimen
 
-## API
+De onderhoudspagina toont vooraf wat kan worden verwijderd. Kies zelf de te bewaren periode of de te verwijderen cache, het model of de vergelijking. Maak vooraf een export of back-up van werk dat je wilt bewaren.
 
-- `GET /api/storage?days=90`: bestandsgroottes, vrije ruimte, aantallen en opruimpreview.
-- `POST /api/storage/cleanup`, `Content-Type: application/json`: `{"action":"history","days":90,"confirmed":true}`. Andere acties: `epex_cache`, `unused_models`. Alleen bekende acties en modelmappen zijn toegestaan; geen willekeurige paden.
-- `GET /api/export?days=30`: ZIP als attachment. Bij bezette berekening, ongeldige periode of te grote export volgt een uitlegbare foutmelding.
+- Oudere prijs-, prognose- en brongegevens verdwijnen volgens de gekozen datumgrens. Een volgende synchronisatie kan nog beschikbare recente bronwaarden opnieuw ophalen.
+- Het verwijderen van de lokale Epex-cache laat de opgeslagen prijs- en voorspelhistorie staan. Epex bouwt de benodigde gegevens bij een volgende berekening opnieuw op.
+- Bij modelverwijdering blijven het actieve model en modellen die een open vergelijking nodig heeft beschermd. Een verwijderd model kun je desgewenst opnieuw downloaden.
+- Losse vergelijkingsresultaten verwijder je afzonderlijk. Dit raakt de actieve voorspelling en de gewone historie niet.
 
-Gebruik deze endpoints via de bestaande Home Assistant-ingress. Er is geen extra poort of externe opslagdienst nodig.
+Opruimen kan worden geweigerd tijdens een export, berekening, vergelijking of modeldownload. Wanneer gegevens al zijn verwijderd en SQLite de vrije pagina's nog niet aan de schijf kan teruggeven, vermeldt de add-on dit apart.
 
-Vanaf 0.2.11 bevat een run ook het opgeslagen weergebied en de Timestral-weerkeuze waar beschikbaar. Regionale uurwaarden blijven bruikbaar voor analyse; exacte locatiecoördinaten blijven uitgesloten. De gedeelde Open-Meteo-payloadcache telt mee onder Overig, wordt automatisch begrensd en het blijvende aanvraagbudget wordt niet gewist door Epex-cache opruimen.
+## API via Ingress
 
-Historische runs met opgehaald GFS-archiefweer bevatten vanaf 0.2.12 een reconstructievlag en een eigen modelversie. De export bewaart de initialisatietijd van de oude weersmodelrun en de gesimuleerde uitgifte, zonder locatiecoördinaten. De cache van historische context en Single Runs deelt de blijvende Open-Meteo-limieten met de overige weerbronnen.
-
-
-Vanaf 0.2.14 staat de SQLite-database met instellingen en prognosehistorie in
-`/share/stroomvoorspeller/stroomvoorspeller.sqlite3`, buiten de privé-appdata.
-De app verplaatst bij de eerste start de database uit `/media/stroomvoorspeller`
-(versie 0.2.13) of anders uit `/data`. De app maakt een gecontroleerde SQLite-kopie inclusief WAL
-en verwijdert de oude kopie pas na een succesvolle migratie. Bestaat de externe
-database al, dan heeft deze voorrang en blijft een eventuele oude kopie staan.
-Als de sharemap niet gekoppeld is, stopt de app met een foutmelding. De mediamap
-blijft gekoppeld om bestaande installaties veilig te kunnen migreren.
-
-De oude database en bijbehorende bestanden zijn uitgesloten van appback-ups.
-Een Home Assistant-backup kan de sharemap apart meenemen als die in de
-back-upselectie staat; controleer je eigen back-upinstellingen. De externe
-database bevat ook de appinstellingen. Als de sharemap bij een herstel ontbreekt,
-zijn die instellingen en de historie niet vanuit alleen de appback-up te herstellen.
-Maak indien gewenst apart een consistente kopie van de database terwijl de app
-gestopt is. Een analyse-export is geen volledige herstelbackup.
-
-
-## Onderzoeksgegevens van het Nederlandse elektriciteitsnet
-
-De lokale verzamelaar vraagt elke zes uur de Nederlandse day-aheadverwachtingen voor verbruik, zon, wind op land en wind op zee op bij Energy-Charts. Iedere reeks wordt afzonderlijk bewaard met de doelkwartieren, eenheid MW, bron, licentie en het tijdstip waarop het antwoord lokaal beschikbaar kwam. Een nieuwe versie overschrijft de vorige niet. Gebruik voor een reconstructie alleen antwoorden die uiterlijk bij de modeluitgifte ontvangen waren. De generatietijd van het API-antwoord bewijst op zichzelf geen eerdere publicatie. De standaardretentie van invoersnapshots is 180 dagen. De analyse-export bevat deze reeksen in `research_forecasts.jsonl`. Bron en naamsvermelding: Fraunhofer Energy-Charts, CC BY 4.0. [API](https://api.energy-charts.info/)
-
-Met een ingestelde NED-sleutel bewaart de verzamelaar ook de vier afzonderlijke NED-reeksen, inclusief revisietijd per uur en de scheiding tussen actuele waarden en verwachtingen. Verzamelen staat los van de optionele NED-proef. Deze gegevens worden niet aan de actieve modellen toegevoegd. De keuze volgt de Nederlandse vraag-, wind- en zonreeksen van [Day Ahead Predictor](https://github.com/corneel27/day-ahead-prediction) en de vastlegging per uitgiftetijd bij [Foretec EnergyBench](https://github.com/ujohn33/foretec-energy-bench).
-
-Nieuwe voorspellingen delen identieke weerblokken. De offline compacte kopie zet bestaande weerblokken om en herbouwt de tabel met voorspelpunten zonder dubbele primaire index. De conversie controleert elke veldwaarde van de punten en de teruggelezen weergegevens, gevolgd door SQLite-integriteits- en sleutelcontroles.
+| Aanvraag | Resultaat |
+| --- | --- |
+| `GET /api/storage?days=90` | Bestandsgroottes, vrije ruimte en aantallen voor de opruimkeuze |
+| `GET /api/export?days=30` | Analyse-ZIP. Gebruik `days=all` voor alle beschikbare data. |
+| `GET /api/export-status` | Stand van samenstellen en downloaden |
+| `GET /api/research-settings` | Onderzoeksinstellingen en bronstatus, zonder de sleutel |
+| `PUT /api/research-settings` | Bewaart onderzoekskeuzes en optioneel een nieuwe NED-sleutel |
+| `POST /api/research-settings/ned-test` | Test met de meegestuurde of eerder opgeslagen sleutel. Bewaart geen sleutel of brongegevens. |
+| `POST /api/storage/cleanup` | Bevestigde onderhoudsactie over een bekende categorie |

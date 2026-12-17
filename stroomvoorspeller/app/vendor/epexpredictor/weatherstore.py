@@ -1,137 +1,148 @@
 import asyncio
-import logging
 from datetime import datetime, timedelta, timezone
-from typing import override
+import os
+from urllib.parse import urlencode
 
+import numpy as np
 import pandas as pd
-from .datastore import DataStore
-from .priceregion import PriceRegion
 
-log = logging.getLogger(__name__)
+from .datastore import DataStore
+
+FEATURES = {
+    "wind": ("wind_speed_80m", "km/h"), "temp": ("temperature_2m", "°C"),
+    "irradiance": ("global_tilted_irradiance", "W/m²"), "pressure": ("pressure_msl", "hPa"),
+    "humidity": ("relative_humidity_2m", "%"),
+}
+
 
 class WeatherStore(DataStore):
-    """
-    Fetches and caches weather data from OpenMeteo
-    TODO: add management of allowed API calls, delay queries if needed
-    """
-
-    data: pd.DataFrame
-    region: PriceRegion
-    storage_dir: str|None
-
-    update_lock: asyncio.Lock
-
-    def __init__(self, region : PriceRegion, storage_dir: str|None =None):
+    def __init__(self, region, storage_dir=None, *, reconstructed=False):
         super().__init__(region, storage_dir, "weather_v2")
-        self.update_lock = asyncio.Lock()
+        self.reconstructed = reconstructed
 
-    @override
-    def get_next_horizon_revalidation_time(self) -> datetime | None:
+    def expected_columns(self):
+        return [f"{key}_{i}" for i in range(len(self.region.latitudes)) for key in FEATURES]
+
+    def get_next_horizon_revalidation_time(self):
         return self.last_updated + timedelta(hours=6)
 
-    async def refresh_range(self, rstart: datetime, rend: datetime) -> bool:
-        async with self.update_lock:
-            lats = ",".join(map(str, self.region.latitudes))
-            lons = ",".join(map(str, self.region.longitudes))
-
-            updated = False
-            if self.needs_history_query(rstart):
-                host = "historical-forecast-api.open-meteo.com"
-            else:
-                host = "api.open-meteo.com"
-
-            # Whole historical months share cache across adjacent backtests.
-            # Each API range remains <=31 days; current month stops at today.
-            ranges=[(rstart.date(),rend.date())]
-            if host.startswith("historical-"):
-                from calendar import monthrange
-                ranges=[];first=rstart.date().replace(day=1)
-                while first<=rend.date():
-                    last=first.replace(day=monthrange(first.year,first.month)[1])
-                    ranges.append((first,min(last,datetime.now(timezone.utc).date())))
-                    first=last+timedelta(days=1)
+    async def _request(self, host, step, **query):
+        from ...weather_cache import cached_json
+        variables = {key: ("shortwave_radiation" if self.reconstructed and key == "irradiance" else field)
+                     for key, (field, _) in FEATURES.items()}
+        query.update(latitude=",".join(map(str, self.region.latitudes)),
+                     longitude=",".join(map(str, self.region.longitudes)), timezone="UTC",
+                     wind_speed_unit="kmh")
+        query[step] = ",".join(variables.values())
+        url = f"https://{host}/v1/forecast?" + urlencode(query)
+        data, observed = await asyncio.to_thread(cached_json, url, os.environ.get("DATA_DIR", "/data"))
+        if isinstance(data, dict):
+            data = [data]
+        if not isinstance(data, list) or len(data) != len(self.region.latitudes):
+            raise ValueError("Epex-weerbron mist locaties")
+        frames = []
+        for i, block in enumerate(data):
             try:
-                from ...weather_cache import cached_json
-                import os
-                chunks=[]
-                for first,last in ranges:
-                    url = f"https://{host}/v1/forecast?latitude={lats}&longitude={lons}&azimuth=0&tilt=0&start_date={first.isoformat()}&end_date={last.isoformat()}&minutely_15=wind_speed_80m,temperature_2m,global_tilted_irradiance,pressure_msl,relative_humidity_2m&timezone=UTC"
-                    data, _ = await asyncio.to_thread(cached_json,url,os.environ.get("DATA_DIR","/data"))
-                    if isinstance(data,dict): data=[data]
-                    if not isinstance(data,list) or len(data)!=len(self.region.latitudes):
-                        raise ValueError("Epex-weerbron mist locaties")
-                    frames = []
-                    for i, fc in enumerate(data):
-                        df = pd.DataFrame()
-                        df["time"] = fc["minutely_15"]["time"]
-                        df[f"wind_{i}"] = fc["minutely_15"]["wind_speed_80m"]
-                        df[f"temp_{i}"] = fc["minutely_15"]["temperature_2m"]
-                        df[f"irradiance_{i}"] = fc["minutely_15"]["global_tilted_irradiance"]
-                        df[f"pressure_{i}"] = fc["minutely_15"]["pressure_msl"]
-                        df[f"humidity_{i}"] = fc["minutely_15"]["relative_humidity_2m"]
-                        df.set_index("time", inplace=True)
-                        frames.append(df.dropna())
-                    df = pd.concat(frames, axis=1)
-                    df.index=pd.to_datetime(df.index,utc=True)
-                    chunks.append(df)
-                df=pd.concat(chunks).sort_index()
-                df=df[~df.index.duplicated(keep="last")]
+                raw, units = block[step], block[step + "_units"]
+                if any(units[variables[key]] != unit for key, (_, unit) in FEATURES.items()):
+                    raise ValueError("Epex-weerbron heeft andere eenheden")
+                index = pd.to_datetime(raw["time"], utc=True)
+                grid = "1h" if step == "hourly" else "15min"
+                if index.hasnans or not index.is_unique or not index.is_monotonic_increasing or not (index.floor(grid) == index).all():
+                    raise ValueError("Epex-weerbron heeft ongeldige kwartiertijden")
+                frame = pd.DataFrame({f"{key}_{i}": raw[field] for key, field in variables.items()},
+                                     index=index, dtype=float)
+            except (TypeError, KeyError) as exc:
+                raise ValueError("Epex-weerbron mist weerwaarden") from exc
+            frames.append(frame)
+        result = pd.concat(frames, axis=1)
+        if result.empty:
+            raise ValueError("Epex-weerbron leverde geen tijdstippen")
+        if step == "hourly":
+            # Use the hour containing each quarter. Do not extrapolate past its end.
+            index = pd.date_range(result.index[0], result.index[-1] + timedelta(minutes=45), freq="15min")
+            result = result.reindex(index, method="ffill", tolerance=timedelta(minutes=45))
+        result = result.replace([np.inf, -np.inf], np.nan).dropna()
+        if result.empty:
+            raise ValueError("Epex-weerbron leverde geen volledig gevuld tijdstip")
+        return result, datetime.fromtimestamp(observed, timezone.utc)
 
-                updated = self._update_data(df) or updated
-            except Exception as e:
-                log.warning(f"{self.region.bidding_zone_entsoe}: Failed to fetch weather data: error: {str(e)}")
-                raise e
-            finally:
-                if updated:
-                    log.info(f"{self.region.bidding_zone_entsoe}: weather data updated")
-                    self.data.sort_index(inplace=True)
-                    await self.serialize()
+    async def forecast(self, start, end):
+        # The live endpoint has a shared TTL and uses one timed fetch for the
+        # whole grid. Old archive requests never update the live observation time.
+        frame, observed = await self._request("api.open-meteo.com", "minutely_15",
+            azimuth=0, tilt=0, past_days=3, forecast_days=8)
+        frame = frame[(frame.index >= start) & (frame.index < end)]
+        if frame.empty:
+            raise ValueError("Epex-weerbron heeft nog geen toekomstige kwartieren")
+        return frame, observed
 
-            return updated
+    async def archived_forecast(self, start, end, issue, first_run):
+        # Older runs are tried if the preferred run is absent or partial.
+        highest = None
+        failure = None
+        for offset in (0, 6, 12, 24):
+            run = first_run - timedelta(hours=offset)
+            if run > issue - timedelta(hours=12):
+                raise ValueError("Epex-reconstructie vereist een eerder weerbericht")
+            try:
+                frame, observed = await self._request("single-runs-api.open-meteo.com", "hourly",
+                    models="gfs_global", run=run.strftime("%Y-%m-%dT%H:%M"), forecast_days=10)
+                frame = frame[(frame.index >= start) & (frame.index < end)]
+                if highest is None or len(frame) > len(highest[0]):
+                    highest = frame, observed, run
+                if len(frame) == int((end-start)/timedelta(minutes=15)):
+                    return highest
+            except (ValueError, OSError) as exc:
+                failure = exc
+        if highest is not None and not highest[0].empty:
+            return highest
+        raise ValueError("Geen tijdig GFS-weerbericht met Epex-doelkwartieren") from failure
 
-    async def fetch_missing_data(self, start: datetime, end: datetime) -> bool:
-        start = start.astimezone(timezone.utc)
-        end = end.astimezone(timezone.utc)
-
+    async def fetch_missing_data(self, start, end):
+        missing = list(super().gen_missing_date_ranges(start, end))
+        if not missing:
+            return False
+        # A stable monthly archive key can be reused by multiple issue dates.
+        days = {stamp for first, last in missing for stamp in pd.date_range(
+            first.normalize(), last.normalize(), freq="d")}
+        boundary = pd.Timestamp.now(tz="UTC").normalize() - timedelta(days=1)
+        old = sorted({day.replace(day=1) for day in days if self.reconstructed or day < boundary})
         updated = False
-
-        for rstart, rend in self.gen_missing_date_ranges(start, end):
-            updated = await self.refresh_range(rstart, rend) or updated
-
+        for month in old:
+            last = month + pd.offsets.MonthEnd()
+            # Use month keys across issue dates. Historical training is sliced
+            # at the simulation cutoff before any of these values can be used.
+            limit = boundary if self.reconstructed else boundary - timedelta(days=1)
+            last = min(last, limit)
+            if last < month:
+                continue
+            query = dict(start_date=month.date().isoformat(), end_date=last.date().isoformat())
+            if self.reconstructed:
+                query["models"] = "gfs_global"
+            else:
+                query.update(tilt=0, azimuth=0)
+            frame, observed = await self._request("historical-forecast-api.open-meteo.com",
+                "hourly" if self.reconstructed else "minutely_15", **query)
+            updated = True
+            self.data = pd.concat([self.data, frame.loc[:end] if self.reconstructed else frame])
+            self.data = self.data.loc[~self.data.index.duplicated(keep="last")].sort_index()
+            if self.storage_dir:
+                # A subsequent budget failure can resume from earlier batches.
+                await self.serialize()
+        if not self.reconstructed and any(day >= boundary for day in days):
+            frame, observed = await self._request("api.open-meteo.com", "minutely_15",
+                azimuth=0, tilt=0, past_days=3, forecast_days=8)
+            updated = True
+            if self._update_data(frame):
+                self.data.sort_index(inplace=True)
+                await self.serialize()
         return updated
 
-    @override
-    def gen_missing_date_ranges(self, start: datetime, end: datetime) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
-        # a random hour of the day so we can easily check if we already have that day.
-        # OpenMeteo only has full day queries anyway.
-        start = start.replace(hour=12, minute=0, second=0, microsecond=0)
-        end = end.replace(hour=12, minute=0, second=0, microsecond=0)
-
-        curr = start
-        result = []
-
-        rangestart = None
-        while curr <= end:
-            next_day = curr + timedelta(days=1)
-
-            apiswitch = rangestart is not None and self.needs_history_query(rangestart) != self.needs_history_query(next_day)
-
-
-            if rangestart is not None and (next_day in self.data.index or next_day > end or apiswitch or (curr - rangestart).total_seconds() > 60 * 60 * 24 * 90):
-                # We have the next timeslot already OR its the last timeslot OR the current range exceeds 90 days (max for openmeteo) OR we need to change APIs
-                result.append((pd.to_datetime(rangestart), pd.to_datetime(curr)))
-                rangestart = None
-
-            if rangestart is None and curr not in self.data.index:
-                rangestart = curr
-
-            curr = next_day
-        return result
-
-    def needs_history_query(self, dt: datetime) -> bool:
-        """
-        If query is older than a few weeks, we need OpenMeteo's historical data API.
-        We switch to historical API at 1 day to be safe.
-        """
-        cutoff = datetime.now(timezone.utc) - timedelta(days=1, minutes=1)
-        return dt < cutoff
+    async def refresh_range(self, start, end):
+        frame, _ = await self.forecast(start, end)
+        updated = self._update_data(frame)
+        if updated:
+            self.data.sort_index(inplace=True)
+            await self.serialize()
+        return updated

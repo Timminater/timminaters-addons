@@ -10,9 +10,11 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .storage import Store
+from .storage import COMPACT_VERSION, Store, _encode_snapshot, _snapshot_text
 
-COMPACT_VERSION = 2
+_POINT_TABLES = frozenset({"forecast_point_runs", "forecast_point_details", "forecast_point_values"})
+_SNAPSHOT_COLUMNS = "id,issued_at,source,payload_json,error"
+_DISK_RESERVE = 256 * 1024 ** 2
 
 
 def _convert_inputs(db: sqlite3.Connection, run_id: str, raw: str) -> str:
@@ -49,10 +51,58 @@ def _quoted(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+def _copy_snapshots(db: sqlite3.Connection) -> None:
+    db.executemany(f"INSERT INTO main.input_snapshots ({_SNAPSHOT_COLUMNS}) VALUES (?,?,?,?,?)",
+                   ((row[0], row[1], row[2], _encode_snapshot(_snapshot_text(row[3])), row[4])
+                    for row in db.execute(f"SELECT {_SNAPSHOT_COLUMNS} FROM original.input_snapshots ORDER BY id")))
+    before = db.execute(f"SELECT {_SNAPSHOT_COLUMNS} FROM original.input_snapshots ORDER BY id")
+    after = db.execute(f"SELECT {_SNAPSHOT_COLUMNS} FROM main.input_snapshots ORDER BY id")
+    for left, right in zip(before, after, strict=True):
+        if (tuple(left)[:3] != tuple(right)[:3] or left[4] != right[4]
+                or _snapshot_text(left[3]) != _snapshot_text(right[3])):
+            raise ValueError(f"Controle van bronopname {left[0]} mislukt")
+
+
+def _copy_points(db: sqlite3.Connection) -> None:
+    db.execute("INSERT INTO main.forecast_point_runs(run_id) SELECT id FROM main.forecast_runs ORDER BY id")
+    db.execute("""INSERT INTO main.forecast_point_details(source,quality,reason)
+                  SELECT DISTINCT source,quality,reason FROM original.forecast_points""")
+    db.execute("""
+        INSERT INTO main.forecast_point_values
+        SELECT r.id,o.start_utc,o.end_utc,o.price,o.lower_price,o.upper_price,d.id
+        FROM original.forecast_points o
+        CROSS JOIN main.forecast_point_runs r ON r.run_id=o.run_id
+        CROSS JOIN main.forecast_point_details d
+          ON d.source=o.source AND d.quality=o.quality AND d.reason IS o.reason
+        ORDER BY o.run_id,o.start_utc
+    """)
+    if db.execute("""
+        SELECT 1 FROM original.forecast_points o
+        LEFT JOIN main.forecast_point_runs r ON r.run_id=o.run_id
+        LEFT JOIN main.forecast_point_values p ON p.run_key=r.id AND p.start_utc=o.start_utc
+        LEFT JOIN main.forecast_point_details d ON d.id=p.detail_id
+        WHERE p.run_key IS NULL OR p.end_utc IS NOT o.end_utc OR p.price IS NOT o.price
+           OR p.lower_price IS NOT o.lower_price OR p.upper_price IS NOT o.upper_price
+           OR d.source IS NOT o.source OR d.quality IS NOT o.quality OR d.reason IS NOT o.reason LIMIT 1
+    """).fetchone():
+        raise ValueError("Controle van gekopieerde voorspelpunten mislukt")
+    if db.execute("SELECT count(*) FROM original.forecast_points").fetchone()[0] != db.execute(
+        "SELECT count(*) FROM main.forecast_point_values"
+    ).fetchone()[0]:
+        raise ValueError("Onverwacht aantal voorspelpunten")
+
+
 def _copy_database(source: Path, target: Path) -> int:
     Store(target.parent)
     with closing(sqlite3.connect(target.as_uri(), uri=True)) as db:
         db.row_factory = sqlite3.Row
+        # Bound the staging file itself. Requiring space for the full old file
+        # would prevent a smaller replacement even when it fits on disk.
+        page_size = db.execute("PRAGMA page_size").fetchone()[0]
+        page_budget = max(0, (shutil.disk_usage(target.parent).free - _DISK_RESERVE) // page_size)
+        if page_budget <= db.execute("PRAGMA page_count").fetchone()[0]:
+            raise ValueError("Onvoldoende vrije schijfruimte voor de automatische databaseomzetting")
+        db.execute(f"PRAGMA main.max_page_count={page_budget}")
         # This database is a disposable staging file. The original is attached read-only.
         db.execute("PRAGMA journal_mode=OFF")
         db.execute("PRAGMA foreign_keys=OFF")
@@ -64,20 +114,27 @@ def _copy_database(source: Path, target: Path) -> int:
                 "SELECT name FROM original.sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'")}
             target_tables = {row[0] for row in db.execute(
                 "SELECT name FROM main.sqlite_master WHERE type='table'")}
-            if not {"forecast_runs", "forecast_points"} <= source_tables or source_tables - target_tables:
+            ignored = {"forecast_points"} if source_version < COMPACT_VERSION else _POINT_TABLES
+            point_fields = ("run_id", "start_utc", "end_utc", "price", "lower_price", "upper_price",
+                            "source", "quality", "reason")
+            source_points = tuple(row["name"] for row in db.execute("PRAGMA original.table_info(forecast_points)"))
+            if (source_version > COMPACT_VERSION or "forecast_runs" not in source_tables
+                    or source_tables - target_tables - ignored or source_points != point_fields):
                 raise ValueError("De bron heeft een onbekende Stroomvoorspeller-databasestructuur")
-            for name in sorted(source_tables):
+            for name in sorted(source_tables - ignored):
                 table = _quoted(name)
                 columns = [row["name"] for row in db.execute(f"PRAGMA original.table_info({table})")]
                 writable = {row["name"] for row in db.execute(f"PRAGMA main.table_info({table})")}
                 if set(columns) - writable:
                     raise ValueError(f"De kopie ondersteunt niet alle velden in {name}")
-                if name in {"forecast_runs", "forecast_points"}:
+                if name in {"forecast_runs", "input_snapshots"}:
                     if set(columns) != writable:
                         raise ValueError(f"De bron heeft een andere indeling voor {name}")
                     continue
                 fields = ", ".join(map(_quoted, columns))
                 db.execute(f"INSERT INTO main.{table} ({fields}) SELECT {fields} FROM original.{table}")
+            if "input_snapshots" in source_tables:
+                _copy_snapshots(db)
             if db.execute("SELECT 1 FROM original.sqlite_master WHERE name='sqlite_sequence'").fetchone():
                 db.execute("DELETE FROM main.sqlite_sequence")
                 db.execute("INSERT INTO main.sqlite_sequence SELECT * FROM original.sqlite_sequence")
@@ -90,26 +147,14 @@ def _copy_database(source: Path, target: Path) -> int:
                 raw = _convert_inputs(db, run["id"], run["inputs_json"])
                 db.execute("INSERT INTO main.forecast_runs VALUES(?,?,?,?,?,?)", (*tuple(run)[:5], raw))
                 converted += raw != run["inputs_json"]
-            db.execute("""
-                INSERT INTO main.forecast_points
-                SELECT run_id,start_utc,end_utc,price,lower_price,upper_price,source,quality,reason
-                FROM original.forecast_points ORDER BY run_id,start_utc
-            """)
+            _copy_points(db)
             converted_tables = {"forecast_history_chunks", "forecast_history_refs", "weather_blobs", "forecast_weather_refs"}
-            for name in sorted(source_tables - converted_tables):
+            for name in sorted(source_tables - converted_tables - ignored):
                 table = _quoted(name)
                 before = db.execute(f"SELECT count(*) FROM original.{table}").fetchone()[0]
                 after = db.execute(f"SELECT count(*) FROM main.{table}").fetchone()[0]
                 if before != after:
                     raise ValueError(f"Onverwacht aantal records in {name}")
-            if db.execute("""
-                SELECT 1 FROM original.forecast_points o LEFT JOIN main.forecast_points n USING(run_id,start_utc)
-                WHERE n.run_id IS NULL OR n.end_utc IS NOT o.end_utc OR n.price IS NOT o.price
-                   OR n.lower_price IS NOT o.lower_price OR n.upper_price IS NOT o.upper_price
-                   OR n.source IS NOT o.source OR n.quality IS NOT o.quality OR n.reason IS NOT o.reason LIMIT 1
-            """).fetchone():
-                raise ValueError("Controle van gekopieerde voorspelpunten mislukt")
-            db.execute(f"PRAGMA main.user_version={max(COMPACT_VERSION, source_version)}")
 
         db.execute("DETACH DATABASE original")
         db.execute("PRAGMA journal_mode=DELETE")
@@ -135,19 +180,12 @@ def compact_copy(source: Path, output_dir: Path) -> tuple[Path, int]:
 
 
 def _needs_conversion(db: sqlite3.Connection) -> bool:
-    if db.execute("PRAGMA user_version").fetchone()[0] >= COMPACT_VERSION:
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version == COMPACT_VERSION:
         return False
-    schema = db.execute("SELECT sql FROM sqlite_master WHERE name='forecast_points'").fetchone()
-    if schema is None:
-        raise ValueError("De productiedatabase bevat geen tabel met voorspelpunten")
-    return ("WITHOUT ROWID" not in schema[0].upper() or db.execute("""
-        SELECT 1 FROM forecast_runs
-         WHERE json_type(inputs_json,'$.weather_snapshot')='object'
-            OR (coalesce(json_extract(inputs_json,'$.history_chunked'),0)=0
-                AND (json_type(inputs_json,'$.history')='array'
-                     OR json_type(inputs_json,'$.history_zlib_b64')='text'))
-         LIMIT 1
-    """).fetchone() is not None)
+    if version > COMPACT_VERSION:
+        raise ValueError("De productiedatabase heeft een nieuwere indeling")
+    return True
 
 
 def _clear_staging(staging: Path) -> None:
@@ -172,14 +210,14 @@ def compact_on_start(source: Path) -> tuple[int, int, int] | None:
         _clear_staging(staging)
         with closing(sqlite3.connect(source.as_uri() + "?mode=rw", uri=True, timeout=5)) as original:
             if not _needs_conversion(original):
-                if original.execute("PRAGMA user_version").fetchone()[0] < COMPACT_VERSION:
-                    original.execute(f"PRAGMA user_version={COMPACT_VERSION}")
                 return None
-            before = source.stat().st_size
-            if shutil.disk_usage(source.parent).free < before + 256 * 1024 ** 2:
+            wal = source.with_name(source.name + "-wal")
+            wal_size = wal.stat().st_size if wal.exists() else 0
+            if shutil.disk_usage(source.parent).free < wal_size + _DISK_RESERVE:
                 raise ValueError("Onvoldoende vrije schijfruimte voor de automatische databaseomzetting")
             if original.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
                 raise ValueError("De oorspronkelijke database is nog in gebruik")
+            before = source.stat().st_size
             revision = original.execute("PRAGMA data_version").fetchone()[0]
             staging.mkdir(mode=0o700)
             try:

@@ -36,7 +36,10 @@ jobs:
           python -m pytest -q -p no:cacheprovider --basetemp .pytest-tmp/DEV-003 tests
 
       - name: Check JavaScript syntax
-        run: node --check stroomvoorspeller/app/static/app.js
+        run: |
+          for script in stroomvoorspeller/app/static/*.js; do
+            node --check "$script"
+          done
 
   publish:
     name: Build and publish Stroomvoorspeller

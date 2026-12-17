@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import hashlib
 import math
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from statistics import median
 from typing import Any, Mapping
@@ -17,7 +17,7 @@ LOCAL = ZoneInfo("Europe/Amsterdam")
 STEP = timedelta(minutes=15)
 METHODS = {"local": "Lokaal adaptief", "v4": "Oorspronkelijke v4",
            "epex": "EpexPredictor NL (lokaal)", "timestral": "Timestral (lokaal)"}
-VERSIONS = {"local": "adaptive-quarter-2", "epex": "epex-local-nl-1", "timestral": "timestral-local-209m-1"}
+VERSIONS = {"local": "adaptive-quarter-2", "epex": "epex-local-nl-2", "timestral": "timestral-local-209m-1"}
 TIMESTRAL_REVISION = "9874d252ab0aae16f7f7c999f98f98d6ad7d8365"
 
 
@@ -35,6 +35,8 @@ def epex_version(settings: Mapping) -> str:
 
 
 def timestral_version(settings: Mapping) -> str:
+    from .timestral_presets import IMPROVED_SUFFIX, effective_configuration
+    settings = effective_configuration(settings)
     payload = [settings.get("timestral_context_days", 28)]
     digest = hashlib.sha256(json.dumps(payload).encode()).hexdigest()[:12]
     from .timestral_models import model_spec
@@ -44,7 +46,8 @@ def timestral_version(settings: Mapping) -> str:
     if settings.get("timestral_weather",False):
         from .weather_regions import signature
         weather_tag = ":weather-1-"+signature(settings)
-    return "timestral-local-" + size.lower() + ("-calendar-1:" if settings.get("timestral_calendar", False) else "-1:") + spec["revision"][:12] + ":" + digest + weather_tag
+    suffix = IMPROVED_SUFFIX if settings["_timestral_improved"] else ""
+    return "timestral-local-" + size.lower() + ("-calendar-1:" if settings.get("timestral_calendar", False) else "-1:") + spec["revision"][:12] + ":" + digest + weather_tag + suffix
 
 
 def configured_version(method: str, settings: Mapping) -> str | None:
@@ -161,6 +164,12 @@ def _market_to_tariff(value: float, settings: Mapping, start: datetime) -> float
     return value * (1000 if settings.get("tariff_unit") == "EUR/MWh" else 1)
 
 
+@dataclass(frozen=True)
+class EpexForecastRun(ForecastRun):
+    epex_evidence: dict = field(default_factory=dict)
+    epex_status: dict = field(default_factory=dict)
+
+
 def epex_forecast(history, issued_at, settings, max_points=672, *, runner=None):
     if settings.get("price_source") != "energy_charts_nl" and not settings.get("epex_tariff_confirmed"):
         raise ValueError("Bevestig eerst de markt-naar-HA-tariefomrekening voor EpexPredictor")
@@ -170,6 +179,7 @@ def epex_forecast(history, issued_at, settings, max_points=672, *, runner=None):
     from .local_runtime import run_local
     payload = (runner or run_local)("epex", {"issued_at": issued_at.isoformat(),
         "training_days": settings.get("epex_training_days", 180), "max_points": max_points,
+        "historical": settings.get("_priority") == "history", "recheck": settings.get("_epex_recheck") is True,
         "weather_region": settings.get("weather_region"), "latitude": settings.get("latitude"), "longitude": settings.get("longitude")}, settings, timeout=600)
     known = _prepare_history(history, issued_at, 1)
     points, seen = [], set()
@@ -193,15 +203,24 @@ def epex_forecast(history, issued_at, settings, max_points=672, *, runner=None):
                                    reason="Ingebouwd EpexPredictor NL-model, lokaal getraind met markt- en weerdata"))
     if not points:
         raise ValueError("EpexPredictor leverde geen onbekende toekomstige kwartieren")
-    return ForecastRun(epex_version(settings), issued_at, sorted(points, key=lambda p: p.start_utc), "voorlopig",
-                       ["Lokale EpexPredictor NL single-stage; marktdata Energy-Charts, weerdata Open-Meteo",
-                        "NL-model zonder internationale tweede modelstap; prestaties afzonderlijk evalueren",
-                        "Weergebied: "+settings.get("weather_region","upstream NL")+"; Epex gebruikt afzonderlijke kenmerken per punt",
-                        "Weer uit lokale cache" if payload.get("weather_cached") else "Weerbron ververst tijdens deze run"])
+    evidence = payload.get("epex_evidence", {})
+    if evidence:
+        keys = ("epex_tariff_profile", "epex_multiplier", "epex_offset_eur_kwh", "tariff_unit",
+                "tariff_valid_from", "tariff_valid_to", "price_choice", "price_source", "energy_tax_eur_kwh",
+                "vat_percent", "supplier_fee_eur_kwh_incl_vat")
+        evidence = {**evidence, "tariff": {k: settings[k] for k in keys if k in settings},
+                    "model_version": epex_version(settings)}
+    weather = ("GFS-archiefverwachting van voor de uitgifte" if settings.get("_priority") == "history"
+               else "Weer uit recente lokale cache" if payload.get("weather_cached") else "Open-Meteo-weer gecontroleerd")
+    return EpexForecastRun(epex_version(settings), issued_at, sorted(points, key=lambda p: p.start_utc), "voorlopig",
+                          ["Lokale EpexPredictor NL single-stage met markt- en weerdata", weather],
+                          evidence, payload.get("epex_status", {}))
 
 
 def timestral_forecast(history, issued_at, settings, max_points=672, *, runner=None):
     from .local_runtime import run_local
+    from .timestral_presets import adjust_prices, effective_configuration
+    settings = effective_configuration(settings)
     known = _prepare_history(history, issued_at, 1)
     if not known:
         raise ValueError("Timestral heeft kwartierhistorie nodig")
@@ -227,16 +246,10 @@ def timestral_forecast(history, issued_at, settings, max_points=672, *, runner=N
     if settings.get("timestral_weather",False):
         from .timestral_weather import weather_covariates
         request["weather"] = weather_covariates(settings.get("_weather"),begin,len(context),horizon,issued_at,settings)
-    residual_load = None
+    if settings["_timestral_improved"]:
+        request["weather_layout"] = "solar_wind"
     version = timestral_version(settings)
-    if settings.get("_ned_snapshot") is not None:
-        from .ned import VERSION_SUFFIX, covariate
-        if "weather" not in request:
-            raise ValueError("De Timestral-restvraagtest vereist de bestaande weerinvoer")
-        residual_load = covariate(settings["_ned_snapshot"], begin, len(context), horizon, issued_at)
-        request["residual_load"] = residual_load
-        version += VERSION_SUFFIX
-    payload = (runner or run_local)("timestral", request, settings, timeout=90 if residual_load else 180)
+    payload = (runner or run_local)("timestral", request, settings, timeout=180)
     from .timestral_models import model_spec
     spec = model_spec(settings.get("timestral_model", "209M"))
     if payload.get("model") != spec["repo"] or payload.get("revision") != spec["revision"]:
@@ -245,8 +258,8 @@ def timestral_forecast(history, issued_at, settings, max_points=672, *, runner=N
         raise ValueError("Lokale Timestral-module mist de gekozen weekendinformatie")
     if settings.get("timestral_weather",False) and payload.get("weather") is not True:
         raise ValueError("Lokale Timestral-module mist de gekozen weerinvoer")
-    if residual_load is not None and payload.get("residual_load") is not True:
-        raise ValueError("Lokale Timestral-module mist NED-restvraag")
+    if settings["_timestral_improved"] and payload.get("weather_layout") != "solar_wind":
+        raise ValueError("Lokale Timestral-module mist de nieuwe weerinvoer")
     arrays = [payload.get(key) for key in ("median", "lower", "upper")]
     if any(not isinstance(a, list) or len(a) != horizon for a in arrays):
         raise ValueError("Lokale Timestral-module levert onjuiste voorspellinglengte")
@@ -256,13 +269,19 @@ def timestral_forecast(history, issued_at, settings, max_points=672, *, runner=N
         if not all(math.isfinite(v) for v in (value, lower, upper)) or not lower <= value <= upper:
             raise ValueError("Ongeldige Timestral-kwantielen")
         start = end + i * STEP
-        if start not in known and (residual_load is None or residual_load[len(context) + i] is not None):
+        if start not in known:
+            if settings["_timestral_improved"]:
+                value, lower, upper = adjust_prices(
+                    (value, lower, upper), start, issued_at, request["weather"][1][len(context) + i],
+                    settings.get("tariff_unit", "EUR/kWh"),
+                )
             points.append(ForecastPoint(start, start + STEP, value, lower, upper, source="timestral",
                                        reason="Timestral q10–q90; dekking voor dit tarief nog niet gekalibreerd"))
     return ForecastRun(version, issued_at, points, "voorlopig",
                        [spec["repo"].split("/")[-1] + (" op prijshistorie en regionale weerreeksen" if settings.get("timestral_weather",False) else " op prijshistorie; zonder historische weerscovariaten"),
                         "Regionale weerkenmerken gebruikt" if settings.get("timestral_weather",False) else "Zonder weerkenmerken",
-                        *(["Nederlandse restvraag uit tijdig opgeslagen NED-data"] if residual_load is not None else []),
+                        *(["Zon en wind met maximaal 28 dagen prijshistorie; wind- en weekendcorrectie vanaf overmorgen."]
+                          if settings["_timestral_improved"] else []),
                         "Expliciete weekendinformatie in Nederlandse tijd" if settings.get("timestral_calendar", False) else "Zonder expliciete kalenderinformatie; weekpatronen uitsluitend uit prijzen",
                         "Minder dan 14 dagen context: beperkte weekendhistorie" if len(context) < 14*96 else "Meerdere weken context beschikbaar",
                         "q10–q90 is modelonzekerheid, geen lokaal bewezen 80%-dekking"])

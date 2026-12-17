@@ -16,6 +16,10 @@ from .priceregion import PriceRegion
 
 log = logging.getLogger(__name__)
 
+class MarketUnavailable(Exception):
+    """The market provider temporarily stopped accepting requests."""
+
+
 class PriceStore(DataStore):
     """
     Fetches and caches price info from api.energy-charts.info
@@ -38,10 +42,22 @@ class PriceStore(DataStore):
         self.entsoe_api_key = os.getenv("EPEXPREDICTOR_ENTSOE_API_KEY", None)
         if self.entsoe_api_key is None or len(self.entsoe_api_key) == 0:
             self.entsoe_api_key = None
-            log.warning("EPEXPREDICTOR_ENTSOE_API_KEY is not defined. Not all bidding zones are available.")
+            log.debug("Optional ENTSO-E market fallback is not configured.")
 
         # Nord Pool data is only used when explicitly enabled (licensing depends on use case)
         self.use_nordpool = os.getenv("EPEXPREDICTOR_USE_NORDPOOL", "").strip().lower() in ("1", "true", "yes", "on")
+    def expected_columns(self):
+        return ["price"]
+
+    def gen_missing_date_ranges(self, start, end):
+        # Bound cold-cache requests and save valid batches between requests.
+        for first, last in super().gen_missing_date_ranges(start, end):
+            cursor = first
+            while cursor <= last:
+                cutoff = min(last, cursor + timedelta(days=27))
+                yield cursor, cutoff
+                cursor = cutoff + timedelta(minutes=15)
+
     @override
     def get_next_horizon_revalidation_time(self) -> datetime | None:
         # Refresh more often when the horizon is fairly small (after 13:00 local time if the following day is not yet known)
@@ -87,19 +103,21 @@ class PriceStore(DataStore):
 
             for rstart, rend in self.gen_missing_date_ranges(start, end):
                 checked = True
-                updated |= await self._fetch_and_update_from_energycharts(rstart, rend)
-                if not updated:
-                    # If energy-charts didn't update anything, try ENTSO-E as fallback
-                    updated |= await self._fetch_and_update_from_entsoe(rstart, rend)
-                if not updated:
-                    # Nord Pool is lowest priority (only used if explicitly enabled)
-                    updated |= await self._fetch_and_update_from_nordpool(rstart, rend)
-
+                try:
+                    changed = await self._fetch_and_update_from_energycharts(rstart, rend)
+                except MarketUnavailable:
+                    break
+                if not changed:
+                    changed = await self._fetch_and_update_from_entsoe(rstart, rend)
+                if not changed:
+                    changed = await self._fetch_and_update_from_nordpool(rstart, rend)
+                if changed:
+                    self.data.sort_index(inplace=True)
+                    await self.serialize()
+                    updated = True
 
             if updated:
                 log.info(f"{self.region.bidding_zone_entsoe}: price data updated")
-                self.data.sort_index(inplace=True)
-                await self.serialize()
             elif checked:
                 log.info(f"{self.region.bidding_zone_entsoe}: unable to fetch prices - no newer prices available from any provider. Prices available until {self.get_last_known()}")
             return updated
@@ -156,13 +174,21 @@ class PriceStore(DataStore):
                 log.info(f"{self.region.bidding_zone_entsoe}: fetching price data: {url}")
                 async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=45)) as session:
                     async with session.get(url, headers={"accept": "application/json"}, timeout=ClientTimeout(total=8)) as resp:
+                        if resp.status in {429, 503}:
+                            raise MarketUnavailable()
+                        if resp.status != 200:
+                            return None
                         txt = await resp.text()
                         if "no content available" in txt:
                             return None
 
                         data = json.loads(txt)
+                        if data.get("unit") != "EUR / MWh":
+                            return None
                         timestamps = data["unix_seconds"]
                         prices = data["price"]
+                        if len(timestamps) != len(prices) or len(timestamps) != len(set(timestamps)):
+                            return None
                         df = pd.DataFrame.from_dict(dict(zip(timestamps, prices)), orient="index", columns=["price"])
                         df.index = pd.to_datetime(df.index, unit="s", utc=True)
                         df.index.name = "time"
@@ -174,6 +200,8 @@ class PriceStore(DataStore):
                         df = df.sort_index()
 
                         return df
+        except MarketUnavailable:
+            raise
         except Exception as e:
             log.error(f"{self.region.bidding_zone_entsoe}: failed to fetch prices from energy-charts: {e}")
 

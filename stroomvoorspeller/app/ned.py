@@ -17,10 +17,9 @@ from .storage import utc_iso
 
 SOURCE = "ned_residual_load"
 REQUEST_REVISION = 2
-VERSION_SUFFIX = ":ned-residual-load-1"
 HOUR = timedelta(hours=1)
-QUARTER = timedelta(minutes=15)
-MAX_AGE = timedelta(hours=6)
+REFRESH_INTERVAL = timedelta(hours=3)
+FAILURE_RETRY = timedelta(minutes=30)
 SERIES = ((59, 2), (2, 1), (1, 1), (51, 1))
 USER_AGENT = "Stroomvoorspeller (Home Assistant add-on; https://github.com/Timminater/timminaters-addons)"
 
@@ -169,30 +168,41 @@ def fetch_snapshot(key, clock, *, request=_request):
     return {"observed_at": utc_iso(clock()), "forecast_from": utc_iso(hour), "hourly": values, "components_mw": components}
 
 
-def validate_covariate(row, context, horizon):
-    if (not isinstance(row, list) or len(row) != context + horizon
-            or any(v is not None and (type(v) not in (float, int) or not math.isfinite(v)) for v in row)):
-        raise ValueError("Ongeldige Timestral-restvraagreeks")
-    future = row[context:]
-    covered = next((i for i, v in enumerate(future) if v is None), horizon)
-    if (sum(v is not None for v in row[:context]) < 192 or covered < max(min(96, horizon), horizon - 96)
-            or any(v is not None for v in future[covered:])):
-        raise ValueError("NED-restvraag heeft onvoldoende historie of onvolledige verwachte uren")
+def collect(store, clock, stopped=lambda: False):
+    """Archive the Dutch research series independently from the forecasters."""
+    if stopped():
+        return
+    key = api_key(store.data_dir)
+    if not key:
+        return
+    now = clock()
+    status = store.source_statuses().get(SOURCE, {})
+    if status.get("last_success") and now - parse_dt(status["last_success"]) < REFRESH_INTERVAL:
+        return
+    if (status.get("detail", {}).get("request_revision") == REQUEST_REVISION
+            and status.get("last_attempt") and now - parse_dt(status["last_attempt"]) < FAILURE_RETRY):
+        return
+    detail = {"request_revision": REQUEST_REVISION}
+    try:
+        snapshot = fetch_snapshot(key, clock)
+        if stopped():
+            return
+        store.save_snapshot(parse_dt(snapshot["observed_at"]), SOURCE, snapshot)
+        store.set_source_status(SOURCE, success=True, attempted_at=now,
+                                detail={**detail, "hours": len(snapshot["hourly"])})
+    except ValueError as exc:
+        if not stopped():
+            store.set_source_status(SOURCE, success=False, attempted_at=now, error=str(exc), detail=detail)
 
 
-def covariate(snapshot, begin, context, horizon, issued_at):
-    observed = parse_dt(snapshot["observed_at"])
-    if not timedelta(0) <= issued_at - observed <= MAX_AGE:
-        raise ValueError("Geen tijdig opgeslagen NED-verwachting voor deze uitgifte")
-    forecast_from = parse_dt(snapshot["forecast_from"])
-    future_start = begin + context * QUARTER
-    if future_start < forecast_from:
-        raise ValueError("NED-verwachting begint na het eerste doelkwartier")
-    hourly = snapshot["hourly"]
-    row = []
-    for i in range(context + horizon):
-        stamp = utc_iso((begin + i * QUARTER).replace(minute=0, second=0, microsecond=0))
-        value = hourly.get(stamp)
-        row.append(value[0] if value and all(parse_dt(t) <= observed for t in value[1:]) else None)
-    validate_covariate(row, context, horizon)
-    return row
+def test_connection(key, clock):
+    """Check all four forecast series over a short period without saving anything."""
+    now = parse_dt(clock())
+    start = now.replace(minute=0, second=0, microsecond=0)
+    deadline = time.monotonic() + 16
+    series = [_series(key, kind, activity, 1, start, start + timedelta(days=1), now,
+                      deadline, _request) for kind, activity in SERIES]
+    hours = len(set.intersection(*(set(values) for values in series)))
+    if not hours:
+        raise ValueError("NED leverde geen gezamenlijke prognose-uren")
+    return {"ok": True, "hours": hours, "checked_at": utc_iso(clock())}

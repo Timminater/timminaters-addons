@@ -1,6 +1,7 @@
 """HTTP API and ingestion loop for the local Home Assistant App."""
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import hashlib
 import logging
@@ -34,6 +35,8 @@ except ImportError:  # ``python app/backend.py`` in the container entrypoint
 
 UTC = timezone.utc
 AMSTERDAM = ZoneInfo("Europe/Amsterdam")
+RESEARCH_SETTINGS = ("ned_data_enabled", "energy_research_enabled", "weather_research_enabled", "season_enabled")
+RETIRED_SETTINGS = ("timestral_ned_ab", "timestral_variant_ab")
 LOG = logging.getLogger("stroomvoorspeller")
 DEFAULT_INTERVAL_MINUTES = 5
 VALID_INTERVAL_MINUTES = {5, 15, 30, 60, 120}
@@ -41,6 +44,11 @@ WEATHER_MAX_AGE = timedelta(hours=1)
 VALID_UNITS = {"EUR/kWh", "EUR/MWh"}
 VALID_PRICE_FIELDS = {"tax_included", "tax_excluded"}
 VALID_WINDOWS = {1, 2, 3, 5}
+
+
+def public_settings(settings):
+    private = {*RESEARCH_SETTINGS, *RETIRED_SETTINGS, "ned_api_key"}
+    return {key: value for key, value in settings.items() if key not in private}
 
 
 def _field(obj: Any, name: str, default: Any = None) -> Any:
@@ -142,6 +150,7 @@ class AppService:
         self._export_lock = threading.Lock()
         self._stop = threading.Event()
         self._wake = threading.Event()
+        self._research_wake = threading.Event()
         self._thread: threading.Thread | None = None
         self._research_thread = None
         self._last_price_error: str | None = None
@@ -171,6 +180,8 @@ class AppService:
 
     def get_settings(self) -> dict[str, Any]:
         value = self.store.get_settings()
+        for key in (*RETIRED_SETTINGS, "ned_api_key"):
+            value.pop(key, None)
         value.setdefault("tariff_entity", "")
         value.setdefault("price_source", "home_assistant")
         value.setdefault("tariff_unit", "")
@@ -186,7 +197,6 @@ class AppService:
         value["weather_source"] = "open_meteo"
         value.setdefault("weather_region", "nl")
         value.setdefault("timestral_weather", False)
-        value.setdefault("timestral_ned_ab", False)
         if "ned_data_enabled" not in value:
             from . import ned
             value["ned_data_enabled"] = bool(ned.api_key(self.store.data_dir))
@@ -206,6 +216,8 @@ class AppService:
         else:
             value["weather_enabled"] = value["timestral_weather"] or methods["epex"]
         value.setdefault("energy_research_enabled", True)
+        value.setdefault("weather_research_enabled", True)
+        value.setdefault("season_enabled", False)
         if not value["weather_enabled"]:
             methods["epex"] = False
             if active == "epex" and methods["timestral"]:
@@ -227,21 +239,19 @@ class AppService:
         value["timestral_models"] = MODELS
         value.setdefault("timestral_calendar", True)
         value.setdefault("timestral_context_days", 28)
+        value.setdefault("timestral_variant", "improved")
         value.setdefault("history_days", 90)
         return value
 
     def put_settings(self, body: Mapping[str, Any]) -> dict[str, Any]:
-        from . import ned
-        body = dict(body)
-        ned_key = ned.validate_key(body.pop("ned_api_key")) if "ned_api_key" in body else None
+        body = {key: value for key, value in body.items() if key not in RETIRED_SETTINGS}
         allowed = {"tariff_entity", "price_source", "tariff_unit", "price_field", "price_choice", "supplier",
                    "energy_tax_eur_kwh", "vat_percent", "supplier_fee_eur_kwh_incl_vat", "tariff_valid_from",
                    "tariff_valid_to", "supplier_fee_confirmed", "weather_source", "weather_entities", "latitude", "longitude",
                    "calculation_interval_minutes", "mqtt_enabled", "forecast_methods", "active_method", "epex_training_days", "ml_threads",
                    "epex_tariff_profile", "epex_tariff_confirmed", "epex_multiplier", "epex_offset_eur_kwh",
                    "timestral_model", "timestral_calendar", "timestral_context_days", "history_days", "weather_region",
-                   "timestral_weather", "timestral_ned_ab", "ned_data_enabled", "weather_enabled",
-                   "energy_research_enabled"}
+                   "timestral_weather", "weather_enabled", "timestral_variant"}
         if set(body) - allowed:
             raise ValueError("Onbekende instellingenvelden")
         current = self.get_settings()
@@ -251,21 +261,14 @@ class AppService:
             merged["timestral_weather"] = merged["weather_enabled"]
         elif shared_weather:
             merged["timestral_weather"] = merged["weather_enabled"]
-        for key in ("weather_enabled", "energy_research_enabled"):
-            if type(merged[key]) is not bool:
-                raise ValueError("Zet de databron aan of uit")
-        if type(merged["ned_data_enabled"]) is not bool:
-            raise ValueError("NED-dataverzameling moet aan of uit staan")
-        if merged["ned_data_enabled"] and not (ned_key or ned.api_key(self.store.data_dir)):
-            raise ValueError("Vul een NED API-sleutel in om gegevens te verzamelen")
-        if not merged["ned_data_enabled"]:
-            merged["timestral_ned_ab"] = False
+        if type(merged["weather_enabled"]) is not bool:
+            raise ValueError("Zet de weersverwachting aan of uit")
         from .timestral_models import model_spec
         model_spec(merged["timestral_model"])
         if type(merged["timestral_weather"]) is not bool: raise ValueError("Timestral-weer moet aan of uit staan")
-        if type(merged["timestral_ned_ab"]) is not bool:
-            raise ValueError("De NED-restvraagtest moet aan of uit staan")
         if merged["weather_region"] not in {"local","nl","europe"}: raise ValueError("Kies een geldig weergebied")
+        if merged["timestral_variant"] not in ("improved", "original"):
+            raise ValueError("Kies een geldige Timestral-variant")
         if type(merged["timestral_calendar"]) is not bool:
             raise ValueError("Timestral-weekendinformatie moet aan of uit staan")
         from .methods import METHODS
@@ -312,6 +315,9 @@ class AppService:
         unit = merged.get("tariff_unit") or ""
         if unit and unit not in VALID_UNITS:
             raise ValueError("Tariefunit moet EUR/kWh of EUR/MWh zijn")
+        if price_source == "energy_charts_nl" and unit:
+            # Keep the legacy empty archive key. Explicit market units follow price_rows.
+            unit = "EUR/kWh"
         price_field = merged.get("price_field")
         if price_field not in VALID_PRICE_FIELDS:
             raise ValueError("Kies inclusief of exclusief belasting voor de tariefreeks")
@@ -383,17 +389,14 @@ class AppService:
                "calculation_interval_minutes": interval, "mqtt_enabled": merged["mqtt_enabled"]}
         for key in ("forecast_methods", "active_method", "epex_training_days", "ml_threads", "epex_tariff_profile", "epex_tariff_confirmed",
                     "epex_multiplier", "epex_offset_eur_kwh", "timestral_model", "timestral_calendar", "timestral_context_days",
-                    "history_days", "weather_region", "timestral_weather", "timestral_ned_ab", "ned_data_enabled"):
+                    "history_days", "weather_region", "timestral_weather", "timestral_variant"):
             new[key] = merged[key]
         if "weather_enabled" in body:
             new["weather_enabled"] = merged["weather_enabled"]
-        new["energy_research_enabled"] = merged["energy_research_enabled"]
         scope_keys = ("history_days", "tariff_entity", "price_source", "price_field", "tariff_unit", "price_choice", "supplier",
                       "energy_tax_eur_kwh", "vat_percent", "supplier_fee_eur_kwh_incl_vat", "tariff_valid_from", "tariff_valid_to")
         if any(new[key] != current.get(key) for key in scope_keys):
             new["history_cursor_utc"] = None
-        if ned_key and merged["ned_data_enabled"]:
-            ned.save_key(self.store.data_dir, ned_key)
         saved = self.store.set_settings(new)
         self._analysis_cache = None
         if current.get("mqtt_enabled") and not saved.get("mqtt_enabled"):
@@ -401,7 +404,45 @@ class AppService:
         self._mqtt_exporter.enabled = saved["mqtt_enabled"]
         if any(new[key] != current.get(key) for key in new if key != "history_cursor_utc"):
             self._wake.set()
-        return saved
+        return public_settings(saved)
+
+    def research_settings(self) -> dict[str, Any]:
+        from . import ned
+        cfg = self.get_settings()
+        statuses = self.store.source_statuses()
+        sources = {key: status for key, status in statuses.items()
+                   if key in {ned.SOURCE, "weather_by_location"} or key.startswith("energy_charts_nl_forecast:")}
+        if "weather_by_location" not in sources:
+            with closing(self.store._connect()) as db:
+                row = db.execute("""SELECT issued_at FROM input_snapshots
+                    WHERE source='weather_by_location' AND error IS NULL ORDER BY issued_at DESC LIMIT 1""").fetchone()
+            if row:
+                sources["weather_by_location"] = {"last_success": row[0], "last_attempt": row[0],
+                                                  "error": None, "detail": {}}
+        return {**{key: cfg[key] for key in RESEARCH_SETTINGS},
+                "ned_key_configured": bool(ned.api_key(self.store.data_dir)), "sources": sources}
+
+    def put_research_settings(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        from . import ned, season
+        if set(body) - {*RESEARCH_SETTINGS, "ned_api_key"}:
+            raise ValueError("Onbekende onderzoeksinstelling")
+        current = self.get_settings()
+        changes = {key: body[key] for key in RESEARCH_SETTINGS if key in body}
+        if any(type(value) is not bool for value in changes.values()):
+            raise ValueError("Zet de onderzoeksoptie aan of uit")
+        active = changes.get("ned_data_enabled", current["ned_data_enabled"])
+        key = ned.validate_key(body["ned_api_key"]) if "ned_api_key" in body else ""
+        if active and not (key or ned.api_key(self.store.data_dir)):
+            raise ValueError("Vul een NED API-sleutel in om gegevens te verzamelen")
+        if key and active:
+            ned.save_key(self.store.data_dir, key)
+        if changes:
+            self.store.set_settings(changes)
+        if current["season_enabled"] and changes.get("season_enabled") is False:
+            season.clear(self)
+        if changes or key:
+            self._research_wake.set()
+        return self.research_settings()
 
     @staticmethod
     def _price_identity(settings: Mapping[str, Any]) -> str:
@@ -472,10 +513,29 @@ class AppService:
                    "reasons": sorted(set(reasons)),
                    "missing_inputs": missing_inputs, "coverage": archive.get("coverage_days", 0),
                    "coverage_ratio": archive.get("coverage_ratio", 0), "maturity": maturity}
+        method_status = {}
+        for name, enabled in settings["forecast_methods"].items():
+            if not enabled:
+                continue
+            info = sources.get("method:" + name, {})
+            retry = None
+            if info.get("error") and info.get("last_attempt"):
+                wait = max(settings["calculation_interval_minutes"], 60 if name == "epex" else 15)
+                retry = utc_iso(parse_dt(info["last_attempt"]) + timedelta(minutes=wait))
+            method_status[name] = {key: info.get(key) for key in ("last_success", "last_attempt", "error")}
+            method_status[name]["retry_after"] = retry
+            method_status[name]["usage"] = info.get("detail", {}).get("usage")
+            if name == "epex":
+                detail = info.get("detail", {})
+                method_status[name].update(weather_observed=detail.get("weather_observed"),
+                                           reused_model=detail.get("reused_model"))
         return {"ok": True, "configured": configured, "stale": stale, "errors": errors,
+                "method_status": method_status,
                 "mqtt": {"enabled": settings["mqtt_enabled"],
                          "connected": self._mqtt_exporter.transport is not None},
                 "last_price_update": price_last_success, "last_weather_update": ws.get("last_success"),
+                "price_changed_at": price_detail.get("changed_at") if price_status_matches else None,
+                "weather_changed_at": ws.get("detail", {}).get("changed_at"),
                 "last_model_update": run.get("issued_at") if run else None,
                 "model_version": run.get("model_version") if run else None,
                 "calculation_interval_minutes": settings["calculation_interval_minutes"],
@@ -617,7 +677,8 @@ class AppService:
                                      {"location": {"latitude": lat, "longitude": lon}})
             if self.open_meteo_fetcher is fetch_open_meteo:
                 from .weather import fetch_regional_weather
-                snapshot = fetch_regional_weather(settings["weather_region"],lat,lon,now,self.store.data_dir)
+                snapshot = fetch_regional_weather(settings["weather_region"],lat,lon,now,self.store.data_dir,
+                                                  research=settings["weather_research_enabled"])
             else: snapshot = self.open_meteo_fetcher(lat, lon, now)
             snapshot["profile"] = settings["weather_region"]
             snapshot["location"] = {"latitude": lat, "longitude": lon}
@@ -711,7 +772,7 @@ class AppService:
                     row["entity_id"] = archive_entity
                 # The compound key prevents entity, tax field, or scale changes
                 # from mixing price values in one archive.
-                self.store.upsert_quarters(quarter_rows)
+                changes = self.store.upsert_quarters(quarter_rows, count_changed=True)
                 self.store.upsert_hourly(hourly_rows)
                 settings["history_cursor_utc"] = utc_iso(now)
                 self.store.set_settings({"history_cursor_utc": settings["history_cursor_utc"]})
@@ -721,13 +782,16 @@ class AppService:
                                                      "price_field": settings.get("price_field", "tax_included"),
                                                      "tariff_unit": settings.get("tariff_unit"),
                                                      "archive_entity_id": archive_entity,
+                                                     "changed_at": utc_iso(now) if changes else (
+                                                         price_detail.get("changed_at") if same_price_source else None),
                                                      "rows": len(quarter_rows), "cursor": utc_iso(now)})
                 self._last_price_error = None
                 self.store.save_snapshot(now, "price", {"entity_id": entity, "count": len(quarter_rows),
                                                          "last_known_start": max((utc_iso(r["start_utc"]) for r in quarter_rows), default=None)})
             except Exception as exc:
                 self._last_price_error = str(exc)
-                self.store.set_source_status("price", success=False, attempted_at=now, error=str(exc))
+                self.store.set_source_status("price", success=False, attempted_at=now, error=str(exc),
+                                             detail=price_detail if same_price_source else {})
                 self.store.save_snapshot(now, "price", {}, error=str(exc))
                 return {"ok": False, "message": str(exc)}
 
@@ -736,12 +800,32 @@ class AppService:
                 prior_weather = self.store.latest_snapshot("weather", successful_only=True)
                 weather = (self._weather_snapshot(settings, now, force_weather)
                            if (settings["forecast_methods"]["timestral"] and settings["timestral_weather"] and settings["weather_source"] == "open_meteo") else None)
-                weather_is_new = bool(weather) and (not prior_weather or
-                    weather.get("observed_at") != prior_weather["payload"].get("observed_at"))
+                old_weather = prior_weather["payload"] if prior_weather else {}
+                weather_is_new = bool(weather) and any(weather.get(k) != old_weather.get(k)
+                    for k in ("observed_at", "profile", "location", "hourly"))
                 if weather_is_new:
+                    grid = weather.pop("_research", None)
+                    if grid:
+                        try:
+                            weather["regional_snapshot_id"] = self.store.save_snapshot(
+                                parse_dt(grid["observed_at"]), "weather_by_location", grid)
+                            self.store.set_source_status("weather_by_location", success=True, attempted_at=now,
+                                                         detail={"locations": len(grid.get("locations", []))})
+                        except (OSError, sqlite3.Error, ValueError):
+                            LOG.exception("Extra weergegevens opslaan mislukt")
+                            self.store.set_source_status("weather_by_location", success=False, attempted_at=now,
+                                                         error="Weer per locatie kon niet worden opgeslagen")
+                    changed_at = old_weather.get("changed_at", old_weather.get("observed_at"))
+                    if any(weather.get(k) != old_weather.get(k) for k in ("profile", "location", "hourly")):
+                        changed_at = utc_iso(now)
+                    weather["changed_at"] = changed_at
                     self.store.save_snapshot(now, "weather", weather)
                     self.store.set_source_status("weather", success=True, attempted_at=now,
-                                                 detail={"source": weather.get("source"), "hour_count": len(weather.get("hourly", {}))})
+                                                 detail={"source": weather.get("source"), "changed_at": changed_at,
+                                                         "hour_count": len(weather.get("hourly", {}))})
+                elif weather:
+                    weather.pop("_research", None)
+                    weather = old_weather
                 self._last_weather_error = None
             except Exception as exc:
                 self._last_weather_error = str(exc)
@@ -950,10 +1034,18 @@ class AppService:
                            run["model_version"] if run else configured_version(settings["active_method"], settings))
 
     def _runtime_settings(self, settings, method):
+        def cancelled():
+            if self._stop.is_set():
+                return True
+            current = self.get_settings()
+            return (not current["forecast_methods"].get(method)
+                    or current["weather_region"] != settings["weather_region"]
+                    or (method == "timestral" and any(current[k] != settings[k] for k in
+                        ("timestral_model", "timestral_calendar", "timestral_weather",
+                         "timestral_variant", "timestral_context_days"))))
+
         return {**settings, "_data_dir": str(self.store.data_dir), "_priority": "live",
-                "_cancel": lambda: self._stop.is_set() or not self.get_settings()["forecast_methods"].get(method)
-                or self.get_settings()["weather_region"] != settings["weather_region"]
-                or (method == "timestral" and (self.get_settings()["timestral_model"] != settings["timestral_model"] or self.get_settings()["timestral_calendar"] != settings["timestral_calendar"] or self.get_settings()["timestral_weather"] != settings["timestral_weather"]))}
+                "_cancel": cancelled}
 
     def timestral_status(self, model=None):
         from .local_runtime import timestral_status
@@ -961,9 +1053,10 @@ class AppService:
 
     def _run_methods(self, history, now, weather, used_weather, settings, entity, force, extra_reasons):
         from .methods import epex_forecast, timestral_forecast, configured_version
+        from .timestral_presets import effective_configuration
         runners = {
-            "epex": lambda: epex_forecast(history, now, self._runtime_settings(settings, "epex")),
-            "timestral": lambda: timestral_forecast(history, now, {**self._runtime_settings(settings, "timestral"), "_weather": weather, "_weather_error": self._last_weather_error}),
+            "epex": lambda usage: epex_forecast(history, now, {"_usage": usage, **self._runtime_settings(settings, "epex"), "_epex_recheck": force}),
+            "timestral": lambda usage: timestral_forecast(history, now, {"_usage": usage, **self._runtime_settings(settings, "timestral"), "_weather": weather, "_weather_error": self._last_weather_error}),
         }
         unit = settings.get("tariff_unit") or ((history[-1].get("unit") if history else None) or "EUR/MWh").replace("€/", "EUR/")
         scale = 1000.0 if unit == "EUR/kWh" else 1.0
@@ -980,8 +1073,11 @@ class AppService:
             version = configured_version(method, settings)
             if method == "timestral":
                 known = [r for r in history if r.get("price") is not None]
-                relevant = known[-settings["timestral_context_days"] * 96:]
+                effective = effective_configuration(settings)
+                relevant = known[-effective["timestral_context_days"] * 96:]
                 weather_values = weather.get("hourly") if weather and settings["timestral_weather"] else None
+                if effective.get("_timestral_improved") and weather_values:
+                    weather_values = {t: (v.get("solar_wm2"), v.get("wind_ms")) for t, v in weather_values.items()}
                 evidence = [[(r["start_utc"], r["price"]) for r in relevant], weather_values]
             else:
                 # Epex fetches its own external training/forecast inputs in its worker.
@@ -1000,13 +1096,20 @@ class AppService:
             if not force and failed_recently and method in {"epex", "timestral"}:
                 results[method] = {"ok": False, "message": status["error"], "throttled": True}
                 continue
-            reusable = method == "timestral" and unchanged
-            if not force and (recent or reusable):
+            # One common morning issue before Dutch day-ahead publication. Use
+            # the same window as the Epex feature sample, including after a restart.
+            stamp = now.astimezone(UTC)
+            morning = 8 <= stamp.hour < 10 and all(settings["forecast_methods"].values())
+            due = morning and (not previous or parse_dt(previous["issued_at"]) <
+                               stamp.replace(hour=8, minute=0, second=0, microsecond=0))
+            reusable = method == "timestral" and unchanged and not status.get("error")
+            if not force and not due and (recent or reusable):
                 results[method] = {"ok": True, "unchanged": True, "points": 0,
                                    "model_version": previous["model_version"]}
                 continue
             try:
-                run = runners[method]()
+                usage = {}
+                run = runners[method](usage)
                 known_starts = {r["start_utc"] for r in self.store.quarters(
                     self._archive_entity(entity, settings), as_of=now)
                     if r.get("quality", "valid") in {"valid", "published"}}
@@ -1018,6 +1121,14 @@ class AppService:
                           "weather_snapshot": weather_for_run, "weather_model": None, "price_scale": scale,
                           "weather_region": settings["weather_region"] if method=="epex" else (weather_for_run or {}).get("profile"), "timestral_weather": settings["timestral_weather"],
                           "history": history, "signature": signature}
+                if usage:
+                    inputs["usage"] = usage
+                if method == "epex" and _field(run, "epex_evidence", None):
+                    inputs["epex_evidence"] = _field(run, "epex_evidence")
+                if method == "timestral":
+                    inputs.update(timestral_variant="improved" if effective.get("_timestral_improved") else "original",
+                                  timestral_context_days=effective["timestral_context_days"],
+                                  timestral_calendar=effective["timestral_calendar"])
                 version = _field(run, "model_version", "unknown")
                 quality = _field(run, "quality", "voorlopig")
                 self.store.save_forecast(str(uuid.uuid4()), now, version, quality,
@@ -1026,11 +1137,12 @@ class AppService:
                       "price": _field(p, "price"), "lower": _field(p, "lower"), "upper": _field(p, "upper"),
                       "source": _field(p, "source", method), "reason": _field(p, "reason")} for p in points])
                 self.store.set_source_status("method:" + method, success=True, attempted_at=now,
-                                             detail={"model_version": version, "points": len(points)})
+                                             detail={"model_version": version, "points": len(points), "usage": usage,
+                                                     **(_field(run, "epex_status", {}) or {})})
                 results[method] = {"ok": True, "points": len(points), "model_version": version, "quality": quality}
             except Exception as exc:
                 self.store.set_source_status("method:" + method, success=False, attempted_at=now, error=str(exc),
-                                             detail={"signature": signature})
+                                             detail={"signature": signature, **(getattr(exc, "detail", {}) or {})})
                 results[method] = {"ok": False, "message": str(exc)}
         active = results.get(settings["active_method"], {"ok": True, "points": 0, "disabled": True})
         self._last_model_error = None if active["ok"] else active.get("message")
@@ -1045,28 +1157,37 @@ class AppService:
         if self._thread and self._thread.is_alive(): return
         from . import ned
         ned.migrate_key(self.store.data_dir)
+        from . import model_comparisons
+        try:
+            model_comparisons.resume_pending(self)
+        except (OSError, sqlite3.Error, ValueError):
+            LOG.exception("Opgeslagen vergelijkingen konden niet worden geopend")
         self._stop.clear()
         self._wake.clear()
+        self._research_wake.clear()
         self._thread = threading.Thread(target=self._poll_loop, name="price-poller", daemon=True)
         self._thread.start()
         self._research_thread = threading.Thread(target=self._collect_research, daemon=True, name="research-data")
         self._research_thread.start()
 
     def _collect_research(self):
+        from . import ned
         from .research_data import collect
-        from .timestral_ab import collect as collect_ned
         while not self._stop.is_set():
+            self._research_wake.clear()
             try:
                 if self.get_settings()["energy_research_enabled"]:
                     collect(self.store, self.clock, self._stop.is_set)
-                collect_ned(self, archive_only=True)
+                ned.collect(self.store, self.clock,
+                            lambda: self._stop.is_set() or not self.get_settings()["ned_data_enabled"])
             except Exception:
                 LOG.exception("Onderzoeksgegevens ophalen mislukt")
-            self._stop.wait(900)
+            self._research_wake.wait(900)
 
     def stop(self) -> None:
         self._stop.set()
         self._wake.set()
+        self._research_wake.set()
         if self._thread: self._thread.join(timeout=5)
         if self._research_thread: self._research_thread.join(timeout=5)
         self._mqtt_exporter.stop()
@@ -1136,12 +1257,12 @@ class AppService:
                 until_boundary = max(1, int((next_quarter - now).total_seconds()))
                 interval = min(interval, 5 * 60, until_boundary)
             deadline = time.monotonic() + interval
-            if settings["timestral_ned_ab"]:
+            if settings["season_enabled"]:
                 try:
-                    from .timestral_ab import collect
-                    collect(self, candidate_only=True)
+                    from . import season
+                    season.collect(self)
                 except Exception:
-                    LOG.exception("Timestral-restvraagtest mislukt")
+                    LOG.exception("Dagsamenvattingen maken mislukt")
             self._wake.wait(max(0, deadline - time.monotonic()))
             self._wake.clear()
 
@@ -1192,8 +1313,22 @@ def make_handler(service: AppService, static_dir: str | None = None):
                         self.send_header("Cache-Control", "no-store")
                         self.send_header("X-Content-Type-Options", "nosniff")
                         self.end_headers()
-                        shutil.copyfileobj(archive, self.wfile, length=65536)
+                        service._export_progress = {"state": "transferring", "bytes": size}
+                        try:
+                            shutil.copyfileobj(archive, self.wfile, length=65536)
+                        except OSError:
+                            service._export_progress = {"state": "failed", "bytes": size}
+                            raise
+                        service._export_progress = {"state": "done", "bytes": size}
                     return
+                if path == "/api/export-status":
+                    from .data_management import export_status
+                    return self._send(200, export_status(service))
+                if path == "/api/models":
+                    from .timestral_models import MODELS
+                    return self._send(200, {"models": [service.timestral_status(size) for size in MODELS]})
+                if path == "/api/comparisons" or path.startswith("/api/comparisons/"):
+                    return self._comparison_request(path, query)
                 if path == "/api/methods":
                     from .comparison import comparison
                     selected = query.get("methods", [None])[0]
@@ -1202,17 +1337,35 @@ def make_handler(service: AppService, static_dir: str | None = None):
                         horizon=query.get("horizon", ["all"])[0], selected=selected, days=int(query.get("days", ["45"])[0]),
                         include_details=query.get("details", ["1"])[0] != "0"))
                 if path == "/api/timestral": return self._send(200, service.timestral_status(query.get("model", [None])[0]))
-                if path == "/api/timestral-ab":
-                    from .timestral_ab import report
+                if path == "/api/seasons":
+                    from .season import report
                     return self._send(200, report(service))
+                if path == "/api/contributions":
+                    from .contributions import report
+                    return self._send(200, report(service))
+                if path == "/api/quarter-analysis":
+                    from .quarter_analysis import report
+                    return self._send(200, report(service, int(query.get("days", ["45"])[0]),
+                                                  int(query.get("lead", ["0"])[0]), query.get("scope", ["paired"])[0]))
+                if path == "/api/forecast-review":
+                    from .forecast_review import report
+                    return self._send(200, report(service, days=int(query.get("days", ["14"])[0]),
+                                                  hours=int(query.get("hours", ["2"])[0])))
+                if path == "/api/forecast-review/day":
+                    from .forecast_review import day_detail
+                    raw = query.get("date", [""])[0]
+                    day = date.fromisoformat(raw)
+                    if day.isoformat() != raw:
+                        raise ValueError("Kies een datum in het formaat YYYY-MM-DD")
+                    return self._send(200, day_detail(service, day, days=int(query.get("days", ["14"])[0])))
                 if path == "/api/history-job": return self._send(200, dict(service._history_job))
                 if path == "/api/health": return self._send(200, {"ok": True, "service": "stroomvoorspeller"})
                 if path == "/api/status": return self._send(200, service.status())
                 if path == "/api/entities": return self._send(200, service.entity_list())
+                if path == "/api/research-settings":
+                    return self._send(200, service.research_settings())
                 if path == "/api/settings":
-                    from . import ned
-                    result = service.get_settings()
-                    result["ned_key_configured"] = bool(ned.api_key(service.store.data_dir))
+                    result = public_settings(service.get_settings())
                     if query.get("location", ["1"])[0] != "0":
                         result["location_suggestion"] = service._suggested_coordinates()
                     return self._send(200, result)
@@ -1247,23 +1400,97 @@ def make_handler(service: AppService, static_dir: str | None = None):
 
         def do_PUT(self) -> None:
             path, _ = self._path()
-            if path != "/api/settings": return self._send(404, {"error": "not found"})
+            if path not in {"/api/settings", "/api/research-settings"}:
+                return self._send(404, {"error": "not found"})
             try:
                 size = int(self.headers.get("Content-Length", "0"))
                 if size <= 0 or size > 64 * 1024: return self._send(413, {"error": "request body te groot of leeg"})
                 body = json.loads(self.rfile.read(size))
                 if not isinstance(body, dict): return self._send(400, {"error": "JSON-object verwacht"})
-                from . import ned
-                result = service.put_settings(body)
-                return self._send(200, {**result, "ned_key_configured": bool(ned.api_key(service.store.data_dir))})
+                settings = service.put_research_settings if path == "/api/research-settings" else service.put_settings
+                return self._send(200, settings(body))
             except (json.JSONDecodeError, ValueError, TypeError) as exc:
                 return self._send(400, {"error": str(exc)})
             except Exception as exc:
                 LOG.exception("Settings opslaan mislukt")
                 return self._send(503, {"error": str(exc)})
 
+        def _comparison_request(self, path, query):
+            from . import model_comparisons as jobs
+            from .model_comparison_scores import report
+            parts = path.strip("/").split("/")[2:]
+            try:
+                if self.command == "GET":
+                    if not parts:
+                        return self._send(200, jobs.status(service))
+                    if len(parts) == 2 and parts[1] in ("csv", "json"):
+                        payload = jobs.export_report(service, *parts)
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/csv; charset=utf-8" if parts[1] == "csv" else "application/json")
+                        self.send_header("Content-Disposition", f'attachment; filename="modelvergelijking.{parts[1]}"')
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        return self.wfile.write(payload)
+                    if len(parts) == 1:
+                        job = jobs.status(service, parts[0], include_rows=False)
+                        results = report({**job, "rows": jobs.report_rows(service, parts[0])},
+                                         query.get("issue", [None])[0])
+                        return self._send(200, {**job, "results": results})
+                if self.command == "POST":
+                    size = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < size <= 16384 or self.headers.get_content_type() != "application/json":
+                        raise ValueError("Stuur de vergelijking als JSON")
+                    body = json.loads(self.rfile.read(size))
+                    if not isinstance(body, dict):
+                        raise ValueError("Ongeldige vergelijking")
+                    if parts == ["preview"]:
+                        return self._send(200, jobs.preview(service, body))
+                    if not parts:
+                        confirmed = body.pop("confirmed", False) is True
+                        return self._send(202, jobs.start(service, body, confirmed=confirmed))
+                    if len(parts) == 2 and parts[1] in ("pause", "resume", "cancel", "restart"):
+                        return self._send(200, jobs.action(service, *parts, confirmed=body.get("confirmed") is True))
+                if self.command == "DELETE" and len(parts) == 1:
+                    return self._send(200, jobs.action(service, parts[0], "delete"))
+                return self._send(404, {"error":"Onbekende vergelijkingsactie"})
+            except (TypeError, ValueError, KeyError) as exc:
+                return self._send(400, {"error": str(exc)})
+            except (OSError, sqlite3.Error, RuntimeError):
+                LOG.exception("Vergelijkingsopdracht mislukt")
+                return self._send(503, {"error":"Vergelijken lukt nu niet. Controleer de beschikbare opslag."})
+
         def do_POST(self) -> None:
             path, query = self._path()
+            if path == "/api/research-settings/ned-test":
+                from . import ned
+                try:
+                    size = int(self.headers.get("Content-Length", "0"))
+                    if not 0 <= size <= 2048:
+                        raise ValueError("Ongeldige aanvraag voor de NED-verbinding")
+                    body = json.loads(self.rfile.read(size)) if size else {}
+                    if not isinstance(body, dict) or set(body) - {"ned_api_key"}:
+                        raise ValueError("Onbekende instelling voor de NED-verbinding")
+                    key = ned.validate_key(body.get("ned_api_key", ned.api_key(service.store.data_dir)))
+                except (ValueError, TypeError) as exc:
+                    return self._send(400, {"error": str(exc)})
+                try:
+                    return self._send(200, ned.test_connection(key, service.clock))
+                except (ValueError, OSError) as exc:
+                    return self._send(503, {"error": str(exc)})
+            if path == "/api/comparisons" or path.startswith("/api/comparisons/"):
+                return self._comparison_request(path, query)
+            if path == "/api/epex/diagnose":
+                from .local_runtime import run_local
+                settings = service.get_settings()
+                if not settings["forecast_methods"]["epex"]:
+                    return self._send(400, {"error": "Schakel EpexPredictor eerst in"})
+                try:
+                    result = run_local("epex_diagnose", {k: settings[k] for k in ("weather_region", "latitude", "longitude")},
+                                       service._runtime_settings(settings, "epex"), timeout=30)
+                    return self._send(200, result)
+                except (ValueError, OSError) as exc:
+                    return self._send(503, {"error": str(exc)})
             if path == "/api/storage/cleanup":
                 from .data_management import cleanup
                 try:
@@ -1302,6 +1529,9 @@ def make_handler(service: AppService, static_dir: str | None = None):
                 return self._send(503, {"error": str(exc)})
 
         def do_DELETE(self) -> None:
+            path, query = self._path()
+            if path.startswith("/api/comparisons/"):
+                return self._comparison_request(path, query)
             return self._send(405, {"error": "method not allowed"})
 
         def do_PATCH(self) -> None:
@@ -1344,7 +1574,7 @@ def serve(host: str = "0.0.0.0", port: int = 8099) -> None:
             converted = compact_on_start(store.path) if os.name == "posix" else None
             if converted:
                 before, after, runs = converted
-                LOG.info("Database omgezet: %.2f GiB → %.2f GiB, %d oude runs", before / 2**30, after / 2**30, runs)
+                LOG.info("Database omgezet: %.2f GiB → %.2f GiB, %d inline-invoerrecords omgezet", before / 2**30, after / 2**30, runs)
         except (OSError, ValueError, sqlite3.Error):
             LOG.exception("Automatische databaseomzetting niet uitgevoerd")
         with closing(store._connect()) as db:

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.22
+
+- Alle Timestral-modellen gebruiken met weer standaard zon, wind, weekendinformatie en maximaal 28 dagen prijzen. Vanaf overmorgen geldt overdag een wind- en weekendcorrectie. De oorspronkelijke variant blijft beschikbaar.
+- Analyse opent met je eigen voorspelling. Bekijk de afwijking per dag en per termijn, de kwartierprijzen en de kosten van het gekozen verbruiksmoment.
+- Vergelijk zelf Timestral-modellen met één voorspelling per ochtend over standaard zeven dagen. Bekijk de afwijking, rekentijd en het geheugengebruik. Ontbrekende modellen worden pas na bevestiging gedownload.
+- EpexPredictor gebruikt bij het vergelijken standaard bewaarde voorspellingen. Je kunt ontbrekende dagen apart laten narekenen met historisch weer.
+- De automatische A/B-proeven zijn vervallen. Onderzoeksgegevens zoals NED kun je blijven verzamelen en beheren in Data & opslag.
+- In Instellingen krijgt elke ingeschakelde methode een eigen onderdeel onder Voorspelling. Data & opslag biedt beheer van losse modellen, onderzoeksgegevens, exports en vergelijkingen.
+- Het overzicht toont fouten van elke ingeschakelde methode. EpexPredictor controleert de benodigde bronbestanden en herstelt beschadigde bestanden afzonderlijk. Een historische reconstructie gebruikt eerder uitgegeven GFS-weer voor de doelperiode.
+- Compactere opslag van kwartieren en bronopnamen met automatische controle en omzetting. De nieuwe versie kan de oude database blijven gebruiken als er onvoldoende ruimte voor omzetting is.
+- Extra weerreeksen per locatie en de gebruikte Epex-invoer worden lokaal bewaard. Langere bewaring van dagscores is een afzonderlijke keuze en staat standaard uit.
+
 ## 0.2.21
 
 - Zet een oude database bij de eerste start eenmalig om naar het compacte formaat. Na controle vervangt de app het oorspronkelijke bestand, zodat de bespaarde schijfruimte vrijkomt.

@@ -24,9 +24,9 @@ class PricePredictor:
     region: PriceRegion
     weatherstore: WeatherStore
     pricestore: PriceStore
-    entsoestore: EntsoeDataStore
+    entsoestore: EntsoeDataStore | None
     auxstore: AuxDataStore
-    gasstore: GasPriceStore
+    gasstore: GasPriceStore | None
 
     traindata: pd.DataFrame | None = None
 
@@ -40,8 +40,8 @@ class PricePredictor:
         self.weatherstore = WeatherStore(region, storage_dir)
         self.pricestore = PriceStore(region, storage_dir)
         self.auxstore = AuxDataStore(region, storage_dir)
-        self.entsoestore = EntsoeDataStore(region, storage_dir)
-        self.gasstore = GasPriceStore(region, storage_dir)
+        self.entsoestore = EntsoeDataStore(region, storage_dir) if region.use_entsoe_load_forecast else None
+        self.gasstore = GasPriceStore(region, storage_dir) if region.use_de_nat_gas_price else None
 
         # When set, the price forecasts of these (stage-1) predictors are added as extra
         # input features. Each cross predictor is responsible for delivering its own
@@ -49,17 +49,17 @@ class PricePredictor:
         self.cross_predictors = cross_predictors or []
 
     async def load_from_persistence(self):
-        await asyncio.gather(
-            self.weatherstore.load(),
-            self.pricestore.load(),
-            self.auxstore.load(),
-            self.entsoestore.load(),
-            self.gasstore.load()
-        )
+        sources = [self.weatherstore, self.pricestore]
+        if self.entsoestore is not None:
+            sources.append(self.entsoestore)
+        if self.gasstore is not None:
+            sources.append(self.gasstore)
+        await asyncio.gather(*(source.load() for source in sources))
         return self
 
     def last_data_update(self) -> datetime:
-        return max(self.weatherstore.last_updated, self.pricestore.last_updated, self.entsoestore.last_updated, self.gasstore.last_updated)
+        return max(source.last_updated for source in (self.weatherstore, self.pricestore, self.entsoestore, self.gasstore)
+                   if source is not None)
 
     def use_datastores_from(self, other: "PricePredictor"):
         assert self.region.bidding_zone_entsoe == other.region.bidding_zone_entsoe
@@ -157,12 +157,12 @@ class PricePredictor:
         df = pd.concat([weather, auxdata], axis=1, sort=True)
 
 
-        if self.region.use_entsoe_load_forecast:
+        if self.entsoestore is not None:
             entsoedata = await self.entsoestore.get_data(start, end)
             if len(entsoedata) > 0:
                 df = pd.concat([df, entsoedata], axis=1, sort=True)
 
-        if self.region.use_de_nat_gas_price:
+        if self.gasstore is not None:
             gasprices = await self.gasstore.get_data(start, end)
             gasprices = gasprices.reindex(weather.index).ffill()
             df = pd.concat([df, gasprices], axis=1, sort=True)
@@ -182,7 +182,8 @@ class PricePredictor:
             Not sure when past data becomes "stable", so better be sure and fetch a bit more
         """
         await self.weatherstore.refresh_range(start, end)
-        await self.entsoestore.refresh_range(start, end)
+        if self.entsoestore is not None:
+            await self.entsoestore.refresh_range(start, end)
 
 
     def cleanup(self):
@@ -193,5 +194,7 @@ class PricePredictor:
         self.weatherstore.drop_before(cutoff)
         self.pricestore.drop_before(cutoff)
         self.auxstore.drop_before(cutoff)
-        self.entsoestore.drop_before(cutoff)
-        self.gasstore.drop_before(cutoff)
+        if self.entsoestore is not None:
+            self.entsoestore.drop_before(cutoff)
+        if self.gasstore is not None:
+            self.gasstore.drop_before(cutoff)

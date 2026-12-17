@@ -78,7 +78,9 @@ def test_historical_test_uses_old_runs_and_keeps_archive_scores_out_of_live(tmp_
     def runner(method,body,*args,**kwargs):
         n=body['prediction_length']
         assert body['weather'][0][-n:]==[200]*n
-        return {'model':spec['repo'],'revision':spec['revision'],'calendar':True,'weather':True,'median':[.3]*n,'lower':[.1]*n,'upper':[.5]*n}
+        assert body['weather_layout']=='solar_wind'
+        return {'model':spec['repo'],'revision':spec['revision'],'calendar':True,'weather':True,
+                'weather_layout':body['weather_layout'],'median':[.3]*n,'lower':[.1]*n,'upper':[.5]*n}
     monkeypatch.setattr('app.comparison.timestral_forecast',lambda rows,issue,settings,max_points:timestral_forecast(rows,issue,settings,max_points,runner=runner))
     start_history_test(app,168,'archive');app._history_thread.join(timeout=15)
     assert app._history_job['state']=='completed',app._history_job
